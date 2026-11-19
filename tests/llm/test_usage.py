@@ -15,7 +15,7 @@ from ai_lab.llm import (
     stream,
 )
 from ai_lab.llm.schemas import LLMResponse
-from ai_lab.llm.usage import log_usage_to, record, usage_logger
+from ai_lab.llm.usage import call_context, log_usage_to, record, usage_logger
 from tests.llm.fakes import RecordingModels, StreamingModels, chunk, fake_response
 
 
@@ -168,3 +168,57 @@ def test_a_failed_structured_call_is_still_logged(tmp_path, install_models):
 
     [row] = lines(path)  # the tokens were spent even though the output was unusable
     assert row["input_tokens"] == 11
+
+
+# ── call_context: tag every call with the prompt version that made it ─────
+def test_call_context_fields_are_logged(tmp_path):
+    path = tmp_path / "calls.jsonl"
+    log_usage_to(path)
+
+    with call_context(prompt_version="v2", prompt_sha="abc123"):
+        record(llm_response())
+
+    [row] = lines(path)
+    assert (row["prompt_version"], row["prompt_sha"]) == ("v2", "abc123")
+
+
+def test_fields_do_not_leak_out_of_the_context(tmp_path):
+    path = tmp_path / "calls.jsonl"
+    log_usage_to(path)
+
+    with call_context(prompt_version="v2"):
+        pass
+    record(llm_response())
+
+    assert "prompt_version" not in lines(path)[0]
+
+
+def test_nested_contexts_merge_and_inner_wins(tmp_path):
+    path = tmp_path / "calls.jsonl"
+    log_usage_to(path)
+
+    with call_context(feature="intent", prompt_version="v2"):
+        with call_context(prompt_version="v3"):
+            record(llm_response())
+        record(llm_response())
+
+    inner, outer = lines(path)
+    assert (inner["feature"], inner["prompt_version"]) == ("intent", "v3")
+    assert outer["prompt_version"] == "v2"
+
+
+@pytest.mark.parametrize("key", ["model", "input_tokens", "cost_usd", "ts"])
+def test_a_tag_cannot_overwrite_a_usage_field(key):
+    with pytest.raises(ValueError, match=key), call_context(**{key: "x"}):
+        pass
+
+
+def test_a_real_call_inside_the_context_is_tagged(tmp_path, install_models):
+    path = tmp_path / "calls.jsonl"
+    log_usage_to(path)
+    install_models(RecordingModels(fake_response([types.Part(text="hi")])))
+
+    with call_context(prompt_version="v2"):
+        ask("hi", model="m")
+
+    assert lines(path)[0]["prompt_version"] == "v2"

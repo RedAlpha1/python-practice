@@ -13,7 +13,7 @@ from ai_lab.llm.schemas import (
     from_message,
     to_message,
 )
-from ai_lab.llm.usage import log_usage_to
+from ai_lab.llm.usage import call_context, log_usage_to
 
 __all__ = [
     "ChatMessage",
@@ -26,6 +26,7 @@ __all__ = [
     "TextDelta",
     "ask",
     "ask_structured",
+    "call_context",
     "chat",
     "from_message",
     "log_usage_to",

@@ -32,6 +32,7 @@ from ai_lab.llm import (
     LLMResponse,
     StructuredOutputError,
     ask_structured,
+    call_context,
     log_usage_to,
 )
 from ai_lab.llm.cost import cost_usd
@@ -92,6 +93,12 @@ def load_examples(path: Path, cases: list[LabeledCase]) -> list[IntentExample]:
     return examples
 
 
+def prompt_sha(template: str) -> str:
+    """Short hash of the exact prompt text: a 'v3' label can hide an edited examples
+    file, the hash cannot."""
+    return hashlib.sha256(template.encode("utf-8")).hexdigest()[:12]
+
+
 def cache_key(case: LabeledCase, template: str) -> str:
     """Hash of everything that can change the model's answer.
 
@@ -148,12 +155,16 @@ def classify(case: LabeledCase, version: str, template: str) -> CacheEntry:
         "model": MODEL,
     }
     try:
-        result, usage = ask_structured(
-            template.format(text=case.text),
-            IntentResult,
-            model=MODEL,
-            max_tokens=MAX_TOKENS,
-        )
+        # Tags this call's line in llm_calls.jsonl, so logs show which prompt ran.
+        with call_context(
+            feature="intent", prompt_version=version, prompt_sha=prompt_sha(template)
+        ):
+            result, usage = ask_structured(
+                template.format(text=case.text),
+                IntentResult,
+                model=MODEL,
+                max_tokens=MAX_TOKENS,
+            )
     except StructuredOutputError as e:
         return {
             **entry,
