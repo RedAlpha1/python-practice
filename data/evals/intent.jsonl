@@ -45,3 +45,10 @@
 {"id" : "45", "text" : "ok", "intent" : "other", "city" : null, "note" : "bare acknowledgement: no intent, do not force into a class", "split" : "dev"}
 {"id" : "46", "text" : "Meri application ka kya hua?", "intent" : "application_status", "city" : null, "split" : "dev"}
 {"id" : "47", "text" : "Kal joining thi Pune me, confirm hua kya?", "intent" : "application_status", "city" : "Pune", "note" : "joining date already set: status check, not a new apply", "split" : "test"}
+{"id" : "48", "text" : "PAN bhej diya tha, approve hua ki nahi?", "intent" : "application_status", "city" : null, "note" : "document already sent, asking about approval: status", "split" : "test"}
+{"id" : "49", "text" : "Verification me reject hua, ab kaunsa document lagega?", "intent" : "documents", "city" : null, "note" : "asks which document to submit next: documents, not status", "split" : "test"}
+{"id" : "50", "text" : "Selfie upload karte hi app band ho jata hai", "intent" : "documents", "city" : null, "note" : "upload problem: documents per policy, even though the app misbehaves", "split" : "test"}
+{"id" : "51", "text" : "Office wale mere original documents le gaye, ab tak wapas nahi kiye", "intent" : "complaint", "city" : null, "note" : "mentions documents but reports something gone wrong: complaint", "split" : "test"}
+{"id" : "52", "text" : "Is hafte ka payment kis din aata hai?", "intent" : "salary_query", "city" : null, "note" : "asks about payment schedule, nothing has gone wrong yet: salary_query", "split" : "test"}
+{"id" : "53", "text" : "Incentive ka target pura kiya tha, paisa nahi mila", "intent" : "complaint", "city" : null, "note" : "mentions incentive but reports money not received: complaint", "split" : "test"}
+{"id" : "54", "text" : "Sunday ko kaam karu to double milega?", "intent" : "salary_query", "city" : null, "split" : "test"}
