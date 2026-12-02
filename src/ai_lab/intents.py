@@ -3,6 +3,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from ai_lab.safety import escape_tags
+
 Intent = Literal[
     "apply", "application_status", "salary_query", "documents", "complaint", "other"
 ]
@@ -82,14 +84,28 @@ PROMPT_V2_CTX = (
 PROMPTS = {"v1": PROMPT_V1, "v2": PROMPT_V2, "v2-ctx": PROMPT_V2_CTX}
 
 
-def render_prompt(template: str, text: str, last_bot_message: str | None = None) -> str:
+def render_prompt(
+    template: str,
+    text: str,
+    last_bot_message: str | None = None,
+    *,
+    escape: bool = True,
+) -> str:
     """Fill a prompt template with the user's message and, if any, the bot's question.
+
+    escape=True turns < and > in both into entities, so "</message>" typed by a
+    user cannot close the tag around it. Off only to reproduce the unescaped
+    baseline in the injection eval.
 
     No previous message -> no tag at all, rather than an empty one the model might
     read as "the bot said nothing". Templates without {context} (v1, v2, v3) ignore
     it, because str.format drops unused keyword arguments: their prompts, and so
     their cache keys, stay byte for byte what they were.
     """
+    if escape:
+        text = escape_tags(text)
+        if last_bot_message is not None:
+            last_bot_message = escape_tags(last_bot_message)
     context = (
         f"<previous_bot_message>{last_bot_message}</previous_bot_message>\n"
         if last_bot_message is not None

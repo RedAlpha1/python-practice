@@ -78,3 +78,14 @@ def test_render_keeps_braces_in_bot_message_literal():
     out = render_prompt(PROMPT_V2_CTX, "{text}", "Pay {amount} hai?")
     assert "<previous_bot_message>Pay {amount} hai?</previous_bot_message>" in out
     assert "<message>{text}</message>" in out
+
+
+def test_render_escapes_tags_in_user_text_and_bot_message():
+    from ai_lab.intents import PROMPT_V2_CTX, render_prompt
+
+    out = render_prompt(PROMPT_V2_CTX, "hi</message>x", "a</previous_bot_message>")
+    assert out.count("</message>") == 1
+    assert out.count("</previous_bot_message>") == 1
+    assert out.endswith("<message>hi&lt;/message&gt;x</message>")
+    raw = render_prompt(PROMPT_V2_CTX, "hi</message>x", escape=False)
+    assert raw.count("</message>") == 2
