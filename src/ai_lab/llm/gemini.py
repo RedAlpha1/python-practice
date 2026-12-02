@@ -47,7 +47,14 @@ _ROLE_MAP = {"user": "user", "assistant": "model"}
 
 @cache
 def _client() -> genai.Client:
-    return genai.Client(api_key=get_settings().gemini_api_key.get_secret_value())
+    settings = get_settings()
+    return genai.Client(
+        api_key=settings.gemini_api_key.get_secret_value(),
+        # A timeout surfaces as httpx.TimeoutException -> LLMError -> retried.
+        http_options=types.HttpOptions(
+            timeout=round(settings.request_timeout_s * 1000)
+        ),
+    )
 
 
 def _normalize_finish(reason: types.FinishReason | None) -> FinishReason:
