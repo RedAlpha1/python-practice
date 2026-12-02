@@ -8,6 +8,7 @@ can resume tomorrow without paying again for the cases it already finished.
     uv run python scripts/evals_intents.py --prompt v1   # an older prompt (default: newest)
     uv run python scripts/evals_intents.py --compare v2 v3 --split all  # paired diff
     uv run python scripts/evals_intents.py --compare v2 v2@512 --split all  # thinking
+    uv run python scripts/evals_intents.py --compare v2 v2-ctx --split all --with-context
 """
 
 import argparse
@@ -29,6 +30,7 @@ from ai_lab.intents import (
     IntentResult,
     LabeledCase,
     build_prompt_v3,
+    render_prompt,
 )
 from ai_lab.llm import (
     LLMError,
@@ -156,14 +158,23 @@ def prompt_sha(template: str) -> str:
     return hashlib.sha256(template.encode("utf-8")).hexdigest()[:12]
 
 
+def render(case: LabeledCase, variant: Variant) -> str:
+    """The exact prompt sent for this case. v2 never sees last_bot_message."""
+    return render_prompt(variant.template, case.text, case.last_bot_message)
+
+
 def cache_key(case: LabeledCase, variant: Variant) -> str:
     """Hash of everything that can change the model's answer.
+
+    last_bot_message gets in through the rendered prompt: a context-aware template
+    puts it in the text, so "Jaipur" after two different questions gets two keys.
+    A template that ignores it renders the same prompt, so it rightly shares a key.
 
     Edit the prompt, the message, the schema, the model, max_tokens or the thinking
     budget and the key changes, so a stale answer can never be reused by mistake.
     """
     payload: dict[str, Any] = {
-        "prompt": variant.template.format(text=case.text),
+        "prompt": render(case, variant),
         "schema": IntentResult.model_json_schema(),
         "model": MODEL,
         "max_tokens": variant.max_tokens,
@@ -221,7 +232,7 @@ def classify(case: LabeledCase, variant: Variant) -> CacheEntry:
             thinking_budget=variant.thinking,
         ):
             result, usage = ask_structured(
-                variant.template.format(text=case.text),
+                render(case, variant),
                 IntentResult,
                 model=MODEL,
                 max_tokens=variant.max_tokens,
@@ -280,6 +291,12 @@ def _is_correct(case: LabeledCase, entry: CacheEntry) -> bool:
         return False
     got = IntentResult.model_validate(entry["result"])
     return got.intent == case.intent and _same_city(got.city, case.city)
+
+
+def _shown(case: LabeledCase) -> str:
+    if case.last_bot_message is None:
+        return repr(case.text)
+    return f"{case.text!r} (after bot: {case.last_bot_message!r})"
 
 
 def _answer(entry: CacheEntry) -> str:
@@ -356,7 +373,7 @@ def report(
         for case, got, error in misses:
             expected = f"{case.intent}/{case.city}"
             actual = f"{got.intent}/{got.city}" if got else f"bad output: {error}"
-            print(f"  #{case.id} {case.text!r}")
+            print(f"  #{case.id} {_shown(case)}")
             print(f"      expected {expected}, got {actual}")
             if case.note:
                 print(f"      note: {case.note}")
@@ -406,7 +423,7 @@ def compare_split(
             continue
         for c, a, b in rows:
             print(
-                f"      #{c.id} {c.text!r}: expected {c.intent}/{c.city}, "
+                f"      #{c.id} {_shown(c)}: expected {c.intent}/{c.city}, "
                 f"{old} {_answer(a)}, {new} {_answer(b)}"
             )
     print(f"  same   : {len(pairs) - len(fixed) - len(broken)}")
@@ -485,6 +502,11 @@ def main() -> None:
         metavar=("OLD", "NEW"),
         help=f"run both and diff them case by case; each is a {spec_help}",
     )
+    parser.add_argument(
+        "--with-context",
+        action="store_true",
+        help="only cases that carry a last_bot_message",
+    )
     args = parser.parse_args()
 
     logging.basicConfig(format="%(levelname)s %(name)s: %(message)s")
@@ -494,6 +516,8 @@ def main() -> None:
     prompts = {**PROMPTS, "v3": build_prompt_v3(load_examples(EXAMPLES_PATH, cases))}
     if args.split != "all":
         cases = [c for c in cases if c.split == args.split]
+    if args.with_context:
+        cases = [c for c in cases if c.last_bot_message is not None]
     cache = load_cache(CACHE_PATH)
     if args.compare:
         old, new = (make_variant(s, prompts) for s in args.compare)

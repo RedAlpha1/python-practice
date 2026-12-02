@@ -65,3 +65,26 @@ def test_percentile_nearest_rank():
     assert E._percentile(values, 95) == 19
     assert E._percentile([7], 95) == 7
 
+
+def test_context_changes_the_v2_ctx_cache_key_but_not_v2():
+    """Same text, different bot question: v2-ctx sees a different prompt, so it needs
+    a different key. v2 never sees the question, so its answer can be shared."""
+    a = CASE.model_copy(
+        update={"text": "Jaipur", "last_bot_message": "Kis city mein job?"}
+    )
+    b = CASE.model_copy(
+        update={"text": "Jaipur", "last_bot_message": "Interview kahan?"}
+    )
+    none = CASE.model_copy(update={"text": "Jaipur"})
+
+    ctx = variant("v2-ctx")
+    assert len({E.cache_key(c, ctx) for c in (a, b, none)}) == 3
+    assert len({E.cache_key(c, variant("v2")) for c in (a, b, none)}) == 1
+
+
+def test_real_case_file_loads_with_context_cases():
+    cases = E.load_cases(E.CASES_PATH)
+    with_ctx = [c for c in cases if c.last_bot_message is not None]
+    assert len(with_ctx) >= 6
+    jaipur = {c.intent for c in with_ctx if c.text == "Jaipur"}
+    assert jaipur == {"apply", "application_status", "salary_query"}

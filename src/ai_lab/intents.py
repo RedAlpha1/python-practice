@@ -30,6 +30,9 @@ class LabeledCase(BaseModel):
     city: str | None
     note: str | None = None
     split: Split
+    # What the bot asked just before `text`. "Jaipur" means different things after
+    # "which city do you want work in?" and "where was your interview?".
+    last_bot_message: str | None = None
 
 
 PROMPT_V1 = "Classify this job-seeker message.\n\nMessage: {text}"
@@ -59,7 +62,40 @@ Bangalore -> Bengaluru). null if no city is mentioned.
 
 PROMPT_V2 = INTENT_RULES + "\nMessage: {text}"
 
-PROMPTS = {"v1": PROMPT_V1, "v2": PROMPT_V2}
+# v2 guessed what a bare city name means. With the bot's question in hand there is
+# nothing to guess, so v2-ctx drops that guess and reads the question instead.
+_CITY_GUESS = """ A message that is
+  only a city name is a reply to "which city?", so it is apply."""
+assert _CITY_GUESS in INTENT_RULES, "v2 rules changed: update _CITY_GUESS"
+
+INTENT_RULES_CTX = INTENT_RULES.replace(_CITY_GUESS, "") + (
+    "\nIf <previous_bot_message> is given, it is what the bot asked just before.\n"
+    "Use the previous bot message to understand short replies.\n"
+)
+
+# {context} is either "" or a <previous_bot_message> line: see render_prompt.
+PROMPT_V2_CTX = (
+    INTENT_RULES_CTX
+    + "\nClassify the message below.\n\n{context}<message>{text}</message>"
+)
+
+PROMPTS = {"v1": PROMPT_V1, "v2": PROMPT_V2, "v2-ctx": PROMPT_V2_CTX}
+
+
+def render_prompt(template: str, text: str, last_bot_message: str | None = None) -> str:
+    """Fill a prompt template with the user's message and, if any, the bot's question.
+
+    No previous message -> no tag at all, rather than an empty one the model might
+    read as "the bot said nothing". Templates without {context} (v1, v2, v3) ignore
+    it, because str.format drops unused keyword arguments: their prompts, and so
+    their cache keys, stay byte for byte what they were.
+    """
+    context = (
+        f"<previous_bot_message>{last_bot_message}</previous_bot_message>\n"
+        if last_bot_message is not None
+        else ""
+    )
+    return template.format(text=text, context=context)
 
 
 def build_prompt_v3(examples: list[IntentExample]) -> str:
