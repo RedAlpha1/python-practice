@@ -454,8 +454,8 @@ def compare_cost(entries: dict[str, list[CacheEntry]]) -> None:
             f"p50 {_percentile(latencies, 50)}ms p95 {_percentile(latencies, 95)}ms"
         )
     names = list(entries)
-    if len(per_day) == 2 and None not in per_day.values():
-        a, b = (per_day[v] for v in names)
+    a, b = (per_day.get(v) for v in names[:2]) if len(names) == 2 else (None, None)
+    if a is not None and b is not None:
         print(
             f"  at {CALLS_PER_DAY:,} calls/day: {names[0]} ${a:,.2f}/day, "
             f"{names[1]} ${b:,.2f}/day ({b / a:.1f}x, "
