@@ -91,6 +91,7 @@ def main() -> None:
     # Summarising: replay the chat turn by turn, as the chatbot would have seen it,
     # so the summary rolls forward instead of being written once from everything.
     memory = Memory()
+    sent: list[ChatMessage] = []
     for end in range(1, len(history) + 1, 2):  # after each user message
         sent, memory = compact(history[:end], memory, BUDGET, llm_summarize)
     print(f"\nSummary (covers {memory.covered} messages):\n{memory.summary}")
