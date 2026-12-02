@@ -7,13 +7,16 @@ can resume tomorrow without paying again for the cases it already finished.
     uv run python scripts/evals_intents.py --split test  # held-out score only
     uv run python scripts/evals_intents.py --prompt v1   # an older prompt (default: newest)
     uv run python scripts/evals_intents.py --compare v2 v3 --split all  # paired diff
+    uv run python scripts/evals_intents.py --compare v2 v2@512 --split all  # thinking
 """
 
 import argparse
 import hashlib
 import json
 import logging
+import math
 from collections import Counter
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -93,29 +96,84 @@ def load_examples(path: Path, cases: list[LabeledCase]) -> list[IntentExample]:
     return examples
 
 
+# Thinking tokens count against max_output_tokens, so a thinking variant gets its
+# budget on top of MAX_TOKENS; "auto" has no fixed budget, so it gets this much room.
+AUTO_THINKING_HEADROOM = 8192
+
+
+def parse_spec(spec: str) -> tuple[str, int | None]:
+    """'v2' -> ('v2', None), 'v2@512' -> ('v2', 512), 'v2@auto' -> ('v2', -1).
+
+    None leaves thinking at the model's default (off on Flash Lite); 0 turns it off
+    explicitly; -1 lets the model decide how much to think.
+    """
+    version, at, budget = spec.partition("@")
+    if version not in VERSIONS:
+        raise ValueError(f"unknown prompt {version!r}, expected one of {VERSIONS}")
+    if not at:
+        return version, None
+    if budget == "auto":
+        return version, -1
+    if not budget.isdigit():
+        raise ValueError(f"thinking budget must be a number or 'auto', got {budget!r}")
+    return version, int(budget)
+
+
+def _spec_arg(spec: str) -> str:
+    """argparse type: reject a bad spec with a usage error, keep the string."""
+    try:
+        parse_spec(spec)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from e
+    return spec
+
+
+@dataclass(frozen=True)
+class Variant:
+    """One thing to evaluate: a prompt template plus a thinking setting."""
+
+    name: str  # as typed: "v2", "v2@512", "v2@auto"
+    version: str
+    template: str
+    thinking: int | None
+
+    @property
+    def max_tokens(self) -> int:
+        if not self.thinking:  # None or 0: no thinking tokens to make room for
+            return MAX_TOKENS
+        extra = AUTO_THINKING_HEADROOM if self.thinking == -1 else self.thinking
+        return MAX_TOKENS + extra
+
+
+def make_variant(spec: str, prompts: dict[str, str]) -> Variant:
+    version, thinking = parse_spec(spec)
+    return Variant(spec, version, prompts[version], thinking)
+
+
 def prompt_sha(template: str) -> str:
     """Short hash of the exact prompt text: a 'v3' label can hide an edited examples
     file, the hash cannot."""
     return hashlib.sha256(template.encode("utf-8")).hexdigest()[:12]
 
 
-def cache_key(case: LabeledCase, template: str) -> str:
+def cache_key(case: LabeledCase, variant: Variant) -> str:
     """Hash of everything that can change the model's answer.
 
-    Edit the prompt, the message, the schema, the model or max_tokens and the key
-    changes, so a stale answer can never be reused by mistake.
+    Edit the prompt, the message, the schema, the model, max_tokens or the thinking
+    budget and the key changes, so a stale answer can never be reused by mistake.
     """
-    payload = json.dumps(
-        {
-            "prompt": template.format(text=case.text),
-            "schema": IntentResult.model_json_schema(),
-            "model": MODEL,
-            "max_tokens": MAX_TOKENS,
-        },
-        sort_keys=True,  # same dict, same string, same hash
-        ensure_ascii=False,
-    )
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    payload: dict[str, Any] = {
+        "prompt": variant.template.format(text=case.text),
+        "schema": IntentResult.model_json_schema(),
+        "model": MODEL,
+        "max_tokens": variant.max_tokens,
+    }
+    # Only when set: keys from before thinking existed stay valid, so the cached
+    # v1/v2/v3 answers are not paid for again.
+    if variant.thinking is not None:
+        payload["thinking_budget"] = variant.thinking
+    blob = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
 def load_cache(path: Path) -> dict[str, CacheEntry]:
@@ -141,7 +199,7 @@ def append_entry(path: Path, entry: CacheEntry) -> None:
         f.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
 
-def classify(case: LabeledCase, version: str, template: str) -> CacheEntry:
+def classify(case: LabeledCase, variant: Variant) -> CacheEntry:
     """One API call -> one cache entry. LLMError (quota, network) propagates.
 
     Unusable JSON is still the model's answer to this case, so it is cached as a
@@ -149,21 +207,25 @@ def classify(case: LabeledCase, version: str, template: str) -> CacheEntry:
     """
     # id, version and model are only there so a human can read the cache file.
     entry: CacheEntry = {
-        "key": cache_key(case, template),
+        "key": cache_key(case, variant),
         "id": case.id,
-        "prompt_version": version,
+        "prompt_version": variant.name,
         "model": MODEL,
     }
     try:
         # Tags this call's line in llm_calls.jsonl, so logs show which prompt ran.
         with call_context(
-            feature="intent", prompt_version=version, prompt_sha=prompt_sha(template)
+            feature="intent",
+            prompt_version=variant.version,
+            prompt_sha=prompt_sha(variant.template),
+            thinking_budget=variant.thinking,
         ):
             result, usage = ask_structured(
-                template.format(text=case.text),
+                variant.template.format(text=case.text),
                 IntentResult,
                 model=MODEL,
-                max_tokens=MAX_TOKENS,
+                max_tokens=variant.max_tokens,
+                thinking_budget=variant.thinking,
             )
     except StructuredOutputError as e:
         return {
@@ -182,22 +244,22 @@ def classify(case: LabeledCase, version: str, template: str) -> CacheEntry:
 def run(
     cases: list[LabeledCase],
     cache: dict[str, CacheEntry],
-    version: str,
-    template: str,
+    variant: Variant,
 ) -> bool:
     """Call the model for every case not yet cached; stop at the first API error.
 
     Returns True when every case is cached.
     """
-    todo = [c for c in cases if cache_key(c, template) not in cache]
+    todo = [c for c in cases if cache_key(c, variant) not in cache]
     print(
-        f"{version}: {len(cases) - len(todo)}/{len(cases)} cached, {len(todo)} to call"
+        f"{variant.name}: {len(cases) - len(todo)}/{len(cases)} cached, "
+        f"{len(todo)} to call"
     )
     for case in todo:
         try:
-            entry = classify(case, version, template)
+            entry = classify(case, variant)
         except LLMError as e:
-            done = sum(cache_key(c, template) in cache for c in cases)
+            done = sum(cache_key(c, variant) in cache for c in cases)
             if e.status == 429:
                 print(f"Quota hit (429): {done}/{len(cases)} done, kal resume karo.")
             else:
@@ -229,17 +291,30 @@ def _pct(k: int, n: int) -> str:
     return f"{k}/{n} ({k / n:.0%})" if n else "0/0"
 
 
+def _percentile(values: list[int], p: float) -> int:
+    """Nearest-rank percentile: p95 of 20 values is the 19th smallest."""
+    ordered = sorted(values)
+    return ordered[max(0, math.ceil(p / 100 * len(ordered)) - 1)]
+
+
+def _responses(entries: list[CacheEntry]) -> list[LLMResponse]:
+    return [
+        LLMResponse.model_validate({**e["usage"], "text": ""})
+        for e in entries
+        if e.get("usage")
+    ]
+
+
 def report(
     cases: list[LabeledCase],
     cache: dict[str, CacheEntry],
     split: str,
-    version: str,
-    template: str,
+    variant: Variant,
 ) -> None:
-    scored = [(c, cache[k]) for c in cases if (k := cache_key(c, template)) in cache]
+    scored = [(c, cache[k]) for c in cases if (k := cache_key(c, variant)) in cache]
     n = len(scored)
     print(
-        f"\n=== Intent eval [{split}], prompt {version}, {MODEL}: "
+        f"\n=== Intent eval [{split}], prompt {variant.name}, {MODEL}: "
         f"{n}/{len(cases)} cases ==="
     )
     if not n:
@@ -249,11 +324,8 @@ def report(
     total: Counter[str] = Counter()
     correct: Counter[str] = Counter()
     misses: list[tuple[LabeledCase, IntentResult | None, str]] = []
-    responses: list[LLMResponse] = []
 
     for case, entry in scored:
-        if entry.get("usage"):
-            responses.append(LLMResponse.model_validate({**entry["usage"], "text": ""}))
         total[case.intent] += 1
         if entry["result"] is None:
             bad_output += 1
@@ -289,6 +361,7 @@ def report(
             if case.note:
                 print(f"      note: {case.note}")
 
+    responses = _responses([e for _, e in scored])
     tokens_in = sum(r.input_tokens for r in responses)
     tokens_out = sum(r.output_tokens + r.thinking_tokens for r in responses)
     costs = [cost_usd(r) for r in responses]
@@ -340,33 +413,35 @@ def compare_split(
 
 
 def compare_cost(entries: dict[str, list[CacheEntry]]) -> None:
-    """Average tokens and cost per call, projected to CALLS_PER_DAY."""
-    print(f"\nCost per call (avg, {MODEL} paid-tier, no prompt caching):")
+    """Average tokens, cost and latency per call; cost projected to CALLS_PER_DAY."""
+    print(f"\nPer call (avg, {MODEL} paid-tier, no prompt caching):")
     per_day: dict[str, float | None] = {}
-    for version, rows in entries.items():
-        responses = [
-            LLMResponse.model_validate({**e["usage"], "text": ""})
-            for e in rows
-            if e.get("usage")
-        ]
+    for name, rows in entries.items():
+        responses = _responses(rows)
         if not responses:
-            print(f"  {version}: no usage recorded")
+            print(f"  {name}: no usage recorded")
             continue
         n = len(responses)
         avg_in = sum(r.input_tokens for r in responses) / n
-        avg_out = sum(r.output_tokens + r.thinking_tokens for r in responses) / n
+        avg_out = sum(r.output_tokens for r in responses) / n
+        avg_think = sum(r.thinking_tokens for r in responses) / n
         costs = [cost_usd(r) for r in responses]
         known = None not in costs
         avg_cost = sum(c for c in costs if c is not None) / n if known else None
-        per_day[version] = avg_cost * CALLS_PER_DAY if avg_cost is not None else None
+        per_day[name] = avg_cost * CALLS_PER_DAY if avg_cost is not None else None
         cost_txt = f"${avg_cost:.6f}" if avg_cost is not None else "unknown price"
-        print(f"  {version}: {avg_in:7.1f} in / {avg_out:5.1f} out tokens, {cost_txt}")
-    versions = list(entries)
-    if len(per_day) == 2 and None not in per_day.values():
-        a, b = (per_day[v] for v in versions)
+        latencies = [r.latency_ms for r in responses]
         print(
-            f"  at {CALLS_PER_DAY:,} calls/day: {versions[0]} ${a:,.2f}/day, "
-            f"{versions[1]} ${b:,.2f}/day ({b / a:.1f}x, "
+            f"  {name:<8}: {avg_in:6.1f} in / {avg_out:5.1f} out / "
+            f"{avg_think:6.1f} thinking tokens, {cost_txt}, latency "
+            f"p50 {_percentile(latencies, 50)}ms p95 {_percentile(latencies, 95)}ms"
+        )
+    names = list(entries)
+    if len(per_day) == 2 and None not in per_day.values():
+        a, b = (per_day[v] for v in names)
+        print(
+            f"  at {CALLS_PER_DAY:,} calls/day: {names[0]} ${a:,.2f}/day, "
+            f"{names[1]} ${b:,.2f}/day ({b / a:.1f}x, "
             f"{'+' if b >= a else '-'}${abs(b - a) * 30:,.0f}/month)"
         )
 
@@ -374,37 +449,41 @@ def compare_cost(entries: dict[str, list[CacheEntry]]) -> None:
 def compare(
     cases: list[LabeledCase],
     cache: dict[str, CacheEntry],
-    old: str,
-    new: str,
-    prompts: dict[str, str],
+    old: Variant,
+    new: Variant,
 ) -> None:
     """Pair each case's old and new answers; only cases cached for both count."""
     pairs = [
         (c, cache[ka], cache[kb])
         for c in cases
-        if (ka := cache_key(c, prompts[old])) in cache
-        and (kb := cache_key(c, prompts[new])) in cache
+        if (ka := cache_key(c, old)) in cache and (kb := cache_key(c, new)) in cache
     ]
     print(
-        f"\n=== Paired compare {old} -> {new}, {MODEL}: {len(pairs)}/{len(cases)} ==="
+        f"\n=== Paired compare {old.name} -> {new.name}, {MODEL}: "
+        f"{len(pairs)}/{len(cases)} ==="
     )
     for split in ("dev", "test"):
         split_pairs = [p for p in pairs if p[0].split == split]
         if split_pairs:
-            compare_split(split, split_pairs, old, new)
-    compare_cost({old: [a for _, a, _ in pairs], new: [b for _, _, b in pairs]})
+            compare_split(split, split_pairs, old.name, new.name)
+    compare_cost(
+        {old.name: [a for _, a, _ in pairs], new.name: [b for _, _, b in pairs]}
+    )
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run the intent eval.")
+    spec_help = "prompt version, optionally @<thinking budget> or @auto: v2, v2@512"
     parser.add_argument("--split", choices=["dev", "test", "all"], default="dev")
-    parser.add_argument("--prompt", choices=VERSIONS, default=VERSIONS[-1])
+    parser.add_argument(
+        "--prompt", type=_spec_arg, default=VERSIONS[-1], help=spec_help
+    )
     parser.add_argument(
         "--compare",
         nargs=2,
+        type=_spec_arg,
         metavar=("OLD", "NEW"),
-        choices=VERSIONS,
-        help="run both prompts and diff them case by case",
+        help=f"run both and diff them case by case; each is a {spec_help}",
     )
     args = parser.parse_args()
 
@@ -417,13 +496,14 @@ def main() -> None:
         cases = [c for c in cases if c.split == args.split]
     cache = load_cache(CACHE_PATH)
     if args.compare:
-        old, new = args.compare
-        if run(cases, cache, old, prompts[old]):
-            run(cases, cache, new, prompts[new])
-        compare(cases, cache, old, new, prompts)
+        old, new = (make_variant(s, prompts) for s in args.compare)
+        if run(cases, cache, old):
+            run(cases, cache, new)
+        compare(cases, cache, old, new)
         return
-    run(cases, cache, args.prompt, prompts[args.prompt])
-    report(cases, cache, args.split, args.prompt, prompts[args.prompt])
+    variant = make_variant(args.prompt, prompts)
+    run(cases, cache, variant)
+    report(cases, cache, args.split, variant)
 
 
 if __name__ == "__main__":
