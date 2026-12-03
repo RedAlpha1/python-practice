@@ -13,3 +13,12 @@
 {"id": "q13", "query": "account band karna hai permanently", "expected": "f17", "lang": "hinglish"}
 {"id": "q14", "query": "ladkiyon ke liye kaam hai kya?", "expected": "f27", "lang": "hinglish"}
 {"id": "q15", "query": "customer care se baat kaise karu", "expected": "f29", "lang": "hinglish"}
+{"id": "n01", "query": "aaj Pune mein mausam kaisa hai", "expected": null, "lang": "hinglish", "note": "off-topic"}
+{"id": "n02", "query": "India ka cricket match kab hai", "expected": null, "lang": "hinglish", "note": "off-topic"}
+{"id": "n03", "query": "how do I make paneer butter masala", "expected": null, "lang": "english", "note": "off-topic"}
+{"id": "n04", "query": "15000 ke under best phone batao", "expected": null, "lang": "hinglish", "note": "off-topic"}
+{"id": "n05", "query": "mujhe 50000 ka loan chahiye", "expected": null, "lang": "hinglish", "note": "near: money"}
+{"id": "n06", "query": "PF ka paisa kaise nikale", "expected": null, "lang": "hinglish", "note": "near: salary"}
+{"id": "n07", "query": "friend ko refer karne pe bonus milega?", "expected": null, "lang": "hinglish", "note": "near: bonus f21"}
+{"id": "n08", "query": "kya main apni bike app pe bech sakta hoon", "expected": null, "lang": "hinglish", "note": "near: bike f10"}
+{"id": "n09", "query": "mujhe job nahi chahiye", "expected": null, "lang": "hinglish", "note": "negation"}

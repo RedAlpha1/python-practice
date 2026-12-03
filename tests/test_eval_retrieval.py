@@ -16,9 +16,13 @@ def test_data_files_load_and_every_expected_id_exists():
     queries = E.load_jsonl(E.QUERIES_PATH, E.Query)
     ids = {f.id for f in faqs}
 
+    answerable = [q for q in queries if q.expected is not None]
+
     assert len(faqs) == len(ids) == 30
-    assert len(queries) == 15
-    assert {q.expected for q in queries} <= ids
+    assert len(answerable) == 15
+    assert len(queries) - len(answerable) >= 8  # no-answer cases
+    assert {q.expected for q in answerable} <= ids
+    assert len({q.id for q in queries}) == len(queries)
 
 
 def test_keyword_rank_puts_most_shared_words_first():
@@ -55,3 +59,24 @@ def test_margin_is_gap_to_best_wrong_answer():
 
     assert E.margin("a", hits) == pytest.approx(0.2)
     assert E.margin("b", hits) == pytest.approx(-0.2)
+
+
+def test_best_threshold_separates_clean_split():
+    t, acc = E.best_threshold(answer_tops=[0.8, 0.75], refuse_tops=[0.6, 0.55])
+
+    assert 0.6 < t <= 0.75
+    assert acc == 1.0
+
+
+def test_best_threshold_with_overlap_counts_mistakes():
+    # 0.7 should refuse but sits above 0.65, which should answer.
+    _, acc = E.best_threshold(answer_tops=[0.8, 0.65], refuse_tops=[0.7, 0.5])
+
+    assert acc == pytest.approx(3 / 4)
+
+
+def test_best_threshold_can_refuse_everything():
+    t, acc = E.best_threshold(answer_tops=[0.5], refuse_tops=[0.9, 0.8])
+
+    assert t > 0.9
+    assert acc == pytest.approx(2 / 3)

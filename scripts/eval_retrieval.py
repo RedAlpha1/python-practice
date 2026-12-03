@@ -7,8 +7,8 @@ Embeddings come from embed(), so they are cached: a rerun makes no API calls.
 """
 
 import argparse
+import math
 import re
-from collections.abc import Callable
 from pathlib import Path
 
 from pydantic import BaseModel
@@ -86,8 +86,6 @@ STOPWORDS = frozenset(
     ]
 )
 
-Ranker = Callable[[list["Query"]], list[list[str]]]
-
 
 class Faq(BaseModel):
     id: str
@@ -102,8 +100,9 @@ class Faq(BaseModel):
 class Query(BaseModel):
     id: str
     query: str
-    expected: str
+    expected: str | None  # None: the FAQ has no answer, the bot should refuse
     lang: str
+    note: str = ""
 
 
 def load_jsonl[T: BaseModel](path: Path, model: type[T]) -> list[T]:
@@ -141,9 +140,34 @@ def margin(expected: str, hits: list[tuple[str, float]]) -> float:
     return right - wrong
 
 
+def best_threshold(
+    answer_tops: list[float], refuse_tops: list[float]
+) -> tuple[float, float]:
+    """The top-score cutoff that best splits answer from refuse: (threshold, accuracy).
+
+    Rule: answer when top score >= threshold. Tries every observed score, plus one
+    just above the highest (refuse everything). Ties: the lowest threshold wins.
+    """
+    everything = answer_tops + refuse_tops
+    candidates = sorted(everything) + [math.nextafter(max(everything), math.inf)]
+    total = len(everything)
+
+    def accuracy(t: float) -> float:
+        right = sum(s >= t for s in answer_tops) + sum(s < t for s in refuse_tops)
+        return right / total
+
+    best = max(candidates, key=lambda t: (accuracy(t), -t))
+    return best, accuracy(best)
+
+
 def score(queries: list[Query], rankings: list[list[str]]) -> dict[str, float]:
-    ranks = [rank_of(q.expected, r) for q, r in zip(queries, rankings, strict=True)]
-    n = len(queries)
+    """Ranking quality over answerable queries only."""
+    ranks = [
+        rank_of(q.expected, r)
+        for q, r in zip(queries, rankings, strict=True)
+        if q.expected is not None
+    ]
+    n = len(ranks)
     return {
         "recall@1": sum(r == 1 for r in ranks) / n,
         f"recall@{K}": sum(r is not None and r <= K for r in ranks) / n,
@@ -158,7 +182,9 @@ def main() -> None:
     prefixed = not args.no_prefixes
 
     faqs = load_jsonl(FAQ_PATH, Faq)
-    queries = load_jsonl(QUERIES_PATH, Query)
+    everything = load_jsonl(QUERIES_PATH, Query)
+    queries = [q for q in everything if q.expected is not None]
+    no_answer = [q for q in everything if q.expected is None]
     ids = [f.id for f in faqs]
 
     doc_vecs = embed([f.text for f in faqs], kind="document", prefixed=prefixed)
@@ -168,7 +194,11 @@ def main() -> None:
         [(ids[i], s) for i, s in search(v, doc_vecs, k=len(faqs))] for v in query_vecs
     ]
     emb_rankings = [[i for i, _ in hits] for hits in emb_hits]
-    margins = [margin(q.expected, h) for q, h in zip(queries, emb_hits, strict=True)]
+    margins = [
+        margin(q.expected, h)
+        for q, h in zip(queries, emb_hits, strict=True)
+        if q.expected is not None
+    ]
     kw_rankings = [keyword_rank(q.query, faqs) for q in queries]
 
     label = "embeddings" + ("" if prefixed else " (no prefixes)")
@@ -187,11 +217,53 @@ def main() -> None:
         "  emb top 3"
     )
     for q, kw, emb, m in zip(queries, kw_rankings, emb_rankings, margins, strict=True):
+        assert q.expected is not None
         flag = "" if rank_of(q.expected, emb) == 1 else "  <-"
         print(
             f"{q.id:<4} {q.lang:<10} {q.expected:<4} {rank_of(q.expected, kw):>3} "
             f"{rank_of(q.expected, emb):>3} {m:+7.3f}  {' '.join(emb[:K])}{flag}"
         )
+
+    report_no_answer(queries, emb_hits, no_answer, faqs, prefixed)
+
+
+def report_no_answer(
+    queries: list[Query],
+    emb_hits: list[list[tuple[str, float]]],
+    no_answer: list[Query],
+    faqs: list[Faq],
+    prefixed: bool,
+) -> None:
+    """Can the top score tell 'has an answer' from 'has none'?"""
+    if not no_answer:
+        return
+    ids = [f.id for f in faqs]
+    doc_vecs = embed([f.text for f in faqs], kind="document", prefixed=prefixed)
+    vecs = embed([q.query for q in no_answer], kind="query", prefixed=prefixed)
+    none_hits = [[(ids[i], s) for i, s in search(v, doc_vecs, k=1)] for v in vecs]
+
+    answer_tops = [h[0][1] for h in emb_hits]
+    refuse_tops = [h[0][1] for h in none_hits]
+    t, acc = best_threshold(answer_tops, refuse_tops)
+
+    print(f"\nno-answer: {len(no_answer)} queries")
+    print(f"answerable top score: {min(answer_tops):.3f} - {max(answer_tops):.3f}")
+    print(f"no-answer  top score: {min(refuse_tops):.3f} - {max(refuse_tops):.3f}")
+    print(f"best threshold {t:.3f}: accuracy {acc:.2f}")
+
+    print("\nall queries by top score (A = should answer, R = should refuse)")
+    rows = [
+        (s, "A", q.id, h[0][0], q.query)
+        for q, h, s in zip(queries, emb_hits, answer_tops, strict=True)
+    ]
+    rows += [
+        (s, "R", q.id, h[0][0], f"{q.query}  [{q.note}]")
+        for q, h, s in zip(no_answer, none_hits, refuse_tops, strict=True)
+    ]
+    for s, want, qid, top, text in sorted(rows, reverse=True):
+        got = "A" if s >= t else "R"
+        flag = "" if got == want else "  <- wrong"
+        print(f"{s:.3f} {want} {qid:<4} {top:<4} {text}{flag}")
 
 
 if __name__ == "__main__":

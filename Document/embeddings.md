@@ -182,3 +182,72 @@ prefixed vectors are never reused for it.
    A difference of 0.07 recall is a single query. Before trusting numbers like
    these: more queries, harder near-duplicates (salary date vs salary amount
    vs bank details), and queries from real users.
+
+## No-answer cases
+
+A FAQ bot must also say "I don't know". `search()` always returns a top hit,
+so the only signal is its score: answer if top score ≥ threshold, else refuse.
+
+9 queries added to `data/evals/retrieval.jsonl` with `"expected": null`:
+
+| id | query | kind |
+|---|---|---|
+| n01 | aaj Pune mein mausam kaisa hai | off-topic |
+| n02 | India ka cricket match kab hai | off-topic |
+| n03 | how do I make paneer butter masala | off-topic |
+| n04 | 15000 ke under best phone batao | off-topic |
+| n05 | mujhe 50000 ka loan chahiye | near: money |
+| n06 | PF ka paisa kaise nikale | near: salary |
+| n07 | friend ko refer karne pe bonus milega? | near: bonus (f21) |
+| n08 | kya main apni bike app pe bech sakta hoon | near: bike (f10) |
+| n09 | mujhe job nahi chahiye | negation |
+
+Metric: for every possible threshold, accuracy of the answer/refuse decision
+over all 24 queries (15 should answer, 9 should refuse). Report the best one.
+
+### Predictions (written before running)
+
+- Answerable queries' top scores: about 0.68–0.82.
+- Off-topic (n01–n04) top scores: about 0.55–0.60, clearly below.
+- Near-domain (n05–n08) and the negation (n09): about 0.66–0.72, **overlapping**
+  the answerable range. n07 (referral → bonus FAQ) and n09 (→ apply FAQ) highest.
+- So: no threshold separates them cleanly. Best accuracy about 0.80, with
+  off-topic refused and 2–3 near-domain queries wrongly answered.
+
+### Results
+
+| | Predicted | Actual |
+|---|---|---|
+| answerable top score | 0.68–0.82 | 0.668–0.815 |
+| off-topic top score | 0.55–0.60 | 0.546–0.599 |
+| near-domain + negation | 0.66–0.72, overlapping | 0.614–0.682, **3 overlap** |
+| best accuracy | ~0.80 | **0.96** at threshold 0.687 |
+
+Sorted by top score, the boundary looks like this:
+
+```
+0.708 A q13  account band karna hai permanently
+0.687 A q15  customer care se baat kaise karu          <- threshold
+0.682 R n09  mujhe job nahi chahiye                [negation]
+0.678 R n07  friend ko refer karne pe bonus milega? [near: bonus]
+0.668 A q01  paise kab aayenge account mein         <- wrongly refused
+0.667 R n08  kya main apni bike app pe bech sakta hoon
+0.628 R n05  mujhe 50000 ka loan chahiye
+```
+
+### What I learned
+
+1. **Off-topic is easy, near-domain is not.** All 4 off-topic queries sit below
+   0.60, far under every answerable one. The trouble is a band of about 0.66–0.69
+   where answerable and near-domain queries mix.
+2. **The negation scored highest of all refusals** (n09, 0.682), as predicted,
+   matched to "Do I need my own vehicle?". It is 0.005 below the threshold:
+   refused by luck, not by design.
+3. **q01 again.** The weakest answerable query (lowest margin in Task 3) is also
+   the one wrongly refused. A badly worded query fails in more than one way.
+4. **0.96 is optimistic.** The threshold was picked on the same 24 queries it is
+   scored on, and the gap at the cut is 0.005. On new queries expect worse.
+   A real threshold needs a held-out set, like the dev/test split in the intent eval.
+5. **Score alone is a weak "I don't know" signal.** For near-domain questions a
+   production bot needs more: an intent check first (the negation case), or an
+   LLM judging whether the retrieved answer actually answers the question.
