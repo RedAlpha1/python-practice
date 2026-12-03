@@ -176,3 +176,27 @@ def test_wrong_number_of_vectors_is_an_error(models, monkeypatch):
 def test_empty_list_makes_no_call(models):
     assert embed([], kind="query") == []
     assert models.calls == []
+
+
+def test_prefixes_can_be_turned_off(models):
+    embed(["a"], kind="query", prefixed=False)
+
+    assert models.texts(0) == ["a"]
+
+
+def test_unprefixed_vectors_are_cached_apart_from_prefixed(models):
+    """Same text, different input to the model: one must never answer for the other."""
+    embed(["a"], kind="query")
+    embed(["a"], kind="query", prefixed=False)
+    embed(["a"], kind="query", prefixed=False)
+
+    assert len(models.calls) == 2
+
+
+def test_without_prefixes_query_and_document_are_the_same_input(models):
+    """No prefix means the model sees identical text, so one call serves both."""
+    q = embed(["a"], kind="query", prefixed=False)
+    d = embed(["a"], kind="document", prefixed=False)
+
+    assert len(models.calls) == 1
+    assert q == d

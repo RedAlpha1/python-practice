@@ -443,7 +443,7 @@ EMBED_BATCH_SIZE = 100
 _embed_cache: dict[Path, dict[str, list[float]]] = {}
 
 
-def _embed_key(model: str, kind: EmbedKind, text: str) -> str:
+def _embed_key(model: str, kind: str, text: str) -> str:
     # \0 cannot appear in a model name or kind, so no two triples join the same way.
     return hashlib.sha256(f"{model}\0{kind}\0{text}".encode()).hexdigest()
 
@@ -477,20 +477,28 @@ def _embed_batch(texts: list[str], model: str) -> list[list[float] | None]:
     return [e.values for e in resp.embeddings or []]
 
 
-def embed(texts: list[str], kind: EmbedKind) -> list[list[float]]:
+def embed(
+    texts: list[str], kind: EmbedKind, *, prefixed: bool = True
+) -> list[list[float]]:
     """One vector per text, in order. kind="query" for what a user searches with,
     "document" for what gets searched; the prefix for each is added here.
 
     Every vector is cached on disk by (model, kind, text): a text is sent to the
     API once, ever. Missing texts go in batches of EMBED_BATCH_SIZE, and each
     batch is saved as soon as it arrives, so a failure keeps the finished ones.
+
+    prefixed=False sends the bare text, for measuring what the prefixes are worth.
     """
     settings = get_settings()
     model = settings.embed_model
     path = settings.embed_cache_path
     cache = _load_embed_cache(path)
 
-    keys = [_embed_key(model, kind, t) for t in texts]
+    # Without a prefix, query and document are the same input: one "raw" key for
+    # both. Prefixed keys stay as they were, so the existing cache stays valid.
+    cache_kind = kind if prefixed else "raw"
+    prefix = _EMBED_PREFIX[kind] if prefixed else ""
+    keys = [_embed_key(model, cache_kind, t) for t in texts]
     # dict, not set: keeps the first-seen order and sends each duplicate once.
     missing = {k: t for k, t in zip(keys, texts, strict=True) if k not in cache}
     todo = list(missing.items())
@@ -499,7 +507,6 @@ def embed(texts: list[str], kind: EmbedKind) -> list[list[float]]:
         path.parent.mkdir(parents=True, exist_ok=True)
     for start in range(0, len(todo), EMBED_BATCH_SIZE):
         batch = todo[start : start + EMBED_BATCH_SIZE]
-        prefix = _EMBED_PREFIX[kind]
         vectors = _embed_batch([prefix + t for _, t in batch], model)
         # Checked outside _embed_batch: a wrong count is not worth a retry.
         if len(vectors) != len(batch) or any(v is None for v in vectors):
@@ -508,7 +515,12 @@ def embed(texts: list[str], kind: EmbedKind) -> list[list[float]]:
             for (key, _), vector in zip(batch, vectors, strict=True):
                 assert vector is not None
                 # No text in the file: the hash is the key, and documents may be private.
-                entry = {"key": key, "model": model, "kind": kind, "vector": vector}
+                entry = {
+                    "key": key,
+                    "model": model,
+                    "kind": cache_kind,
+                    "vector": vector,
+                }
                 f.write(json.dumps(entry) + "\n")
                 cache[key] = vector
 
