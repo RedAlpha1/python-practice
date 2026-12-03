@@ -13,10 +13,10 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
+from ai_lab.faq import FAQ_PATH, Faq, load_jsonl
 from ai_lab.llm import embed
 from ai_lab.vectors import search
 
-FAQ_PATH = Path("data/faq.jsonl")
 QUERIES_PATH = Path("data/evals/retrieval.jsonl")
 K = 3
 
@@ -87,27 +87,12 @@ STOPWORDS = frozenset(
 )
 
 
-class Faq(BaseModel):
-    id: str
-    question: str
-    answer: str
-
-    @property
-    def text(self) -> str:
-        return f"{self.question}\n{self.answer}"
-
-
 class Query(BaseModel):
     id: str
     query: str
     expected: str | None  # None: the FAQ has no answer, the bot should refuse
     lang: str
     note: str = ""
-
-
-def load_jsonl[T: BaseModel](path: Path, model: type[T]) -> list[T]:
-    with open(path, encoding="utf-8") as f:
-        return [model.model_validate_json(line) for line in f if line.strip()]
 
 
 def tokens(text: str) -> set[str]:
