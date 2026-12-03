@@ -1,0 +1,15 @@
+{"id": "q01", "query": "paise kab aayenge account mein", "expected": "f05", "lang": "hinglish"}
+{"id": "q02", "query": "OTP nahi aa raha", "expected": "f18", "lang": "hinglish"}
+{"id": "q03", "query": "bike nahi hai mere paas, kya job milegi?", "expected": "f10", "lang": "hinglish"}
+{"id": "q04", "query": "koi mujhse 500 rupees maang raha hai job dilane ke liye", "expected": "f28", "lang": "hinglish"}
+{"id": "q05", "query": "मुझे बेंगलुरु में काम चाहिए, आप किन शहरों में हैं?", "expected": "f09", "lang": "devanagari"}
+{"id": "q06", "query": "how much will I earn per month doing deliveries", "expected": "f06", "lang": "english"}
+{"id": "q07", "query": "can I just work saturday and sunday", "expected": "f14", "lang": "english"}
+{"id": "q08", "query": "accident ho gaya toh kya cover milega", "expected": "f23", "lang": "hinglish"}
+{"id": "q09", "query": "petrol ka kharcha kaun dega", "expected": "f22", "lang": "hinglish"}
+{"id": "q10", "query": "mera number badal gaya hai", "expected": "f19", "lang": "hinglish"}
+{"id": "q11", "query": "aadhar photo upload karte waqt error aa raha", "expected": "f04", "lang": "hinglish"}
+{"id": "q12", "query": "how do I know if they selected me", "expected": "f12", "lang": "english"}
+{"id": "q13", "query": "account band karna hai permanently", "expected": "f17", "lang": "hinglish"}
+{"id": "q14", "query": "ladkiyon ke liye kaam hai kya?", "expected": "f27", "lang": "hinglish"}
+{"id": "q15", "query": "customer care se baat kaise karu", "expected": "f29", "lang": "hinglish"}
