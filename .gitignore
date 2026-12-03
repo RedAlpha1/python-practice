@@ -15,3 +15,6 @@ wheels/
 # Runtime usage log written by the scripts
 data/llm_calls.jsonl
 data/chat_sessions.jsonl
+
+# Embedding vectors: big, rebuildable from the corpus
+data/cache/

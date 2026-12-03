@@ -1,6 +1,6 @@
 """Public LLM API. Import from here, not from the backend modules."""
 
-from ai_lab.llm.gemini import ask, ask_structured, chat, stream
+from ai_lab.llm.gemini import ask, ask_structured, chat, embed, stream
 from ai_lab.llm.schemas import (
     ChatMessage,
     FinishReason,
@@ -28,6 +28,7 @@ __all__ = [
     "ask_structured",
     "call_context",
     "chat",
+    "embed",
     "from_message",
     "log_usage_to",
     "stream",
