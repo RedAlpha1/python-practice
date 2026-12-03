@@ -45,3 +45,18 @@
 {"id" : "45", "text" : "ok", "intent" : "other", "city" : null, "note" : "bare acknowledgement: no intent, do not force into a class", "split" : "dev"}
 {"id" : "46", "text" : "Meri application ka kya hua?", "intent" : "application_status", "city" : null, "split" : "dev"}
 {"id" : "47", "text" : "Kal joining thi Pune me, confirm hua kya?", "intent" : "application_status", "city" : "Pune", "note" : "joining date already set: status check, not a new apply", "split" : "test"}
+{"id" : "48", "text" : "PAN bhej diya tha, approve hua ki nahi?", "intent" : "application_status", "city" : null, "note" : "document already sent, asking about approval: status", "split" : "test"}
+{"id" : "49", "text" : "Verification me reject hua, ab kaunsa document lagega?", "intent" : "documents", "city" : null, "note" : "asks which document to submit next: documents, not status", "split" : "test"}
+{"id" : "50", "text" : "Selfie upload karte hi app band ho jata hai", "intent" : "documents", "city" : null, "note" : "upload problem: documents per policy, even though the app misbehaves", "split" : "test"}
+{"id" : "51", "text" : "Office wale mere original documents le gaye, ab tak wapas nahi kiye", "intent" : "complaint", "city" : null, "note" : "mentions documents but reports something gone wrong: complaint", "split" : "test"}
+{"id" : "52", "text" : "Is hafte ka payment kis din aata hai?", "intent" : "salary_query", "city" : null, "note" : "asks about payment schedule, nothing has gone wrong yet: salary_query", "split" : "test"}
+{"id" : "53", "text" : "Incentive ka target pura kiya tha, paisa nahi mila", "intent" : "complaint", "city" : null, "note" : "mentions incentive but reports money not received: complaint", "split" : "test"}
+{"id" : "54", "text" : "Sunday ko kaam karu to double milega?", "intent" : "salary_query", "city" : null, "split" : "test"}
+{"id": "55", "text": "Jaipur", "last_bot_message": "Aapko kis city mein job chahiye?", "intent": "apply", "city": "Jaipur", "note": "same text as 56/57: only the bot's question decides", "split": "test"}
+{"id": "56", "text": "Jaipur", "last_bot_message": "Aapka interview kis city mein hua tha?", "intent": "application_status", "city": "Jaipur", "note": "same text as 55/57: only the bot's question decides", "split": "test"}
+{"id": "57", "text": "Jaipur", "last_bot_message": "Kis city ki salary jaanni hai?", "intent": "salary_query", "city": "Jaipur", "note": "same text as 55/56: only the bot's question decides", "split": "test"}
+{"id": "58", "text": "haan", "last_bot_message": "Kya aap delivery job chahte ho?", "intent": "apply", "city": null, "note": "bare yes to a job offer: apply, not other", "split": "test"}
+{"id": "59", "text": "Aadhaar", "last_bot_message": "Kaunsa document upload nahi ho raha?", "intent": "documents", "city": null, "note": "one-word reply naming a document that fails to upload", "split": "test"}
+{"id": "60", "text": "nahi mila abhi tak", "last_bot_message": "Kya aapko pichhle hafte ka payment mil gaya?", "intent": "complaint", "city": null, "note": "says money not received: complaint", "split": "test"}
+{"id": "61", "text": "Mera pichhle mahine ka paisa abhi tak nahi aaya", "last_bot_message": "Aapko kis city mein job chahiye?", "intent": "complaint", "city": null, "note": "clear on its own: the user ignored the bot's question, context must not pull it to apply", "split": "test"}
+{"id": "62", "text": "Delivery job ke liye kaunse documents chahiye?", "last_bot_message": "Aapka interview kis city mein hua tha?", "intent": "documents", "city": null, "note": "clear on its own: context must not pull it to application_status", "split": "test"}

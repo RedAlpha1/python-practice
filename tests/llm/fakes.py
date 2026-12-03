@@ -77,3 +77,31 @@ def fake_response(
             prompt_token_count=11, candidates_token_count=4, thoughts_token_count=3
         ),
     )
+
+
+class EmbeddingModels:
+    """embed_content returns one fake vector per Content and records every call.
+
+    The vector is [len(text), call number], so a test can tell a fresh vector from
+    a cached one. Errors in `errors` are raised one per call before succeeding.
+    """
+
+    def __init__(self, *errors: Exception):
+        self.errors = list(errors)
+        self.calls: list[dict] = []
+
+    def embed_content(self, *, model, contents, config=None):
+        if self.errors:
+            raise self.errors.pop(0)
+        self.calls.append({"model": model, "contents": contents, "config": config})
+        texts = [c.parts[0].text for c in contents]
+        n = float(len(self.calls))
+        return types.EmbedContentResponse(
+            embeddings=[
+                types.ContentEmbedding(values=[float(len(t)), n]) for t in texts
+            ]
+        )
+
+    def texts(self, call: int = -1) -> list[str]:
+        """The texts that went to the API in one call (default: the last one)."""
+        return [c.parts[0].text for c in self.calls[call]["contents"]]

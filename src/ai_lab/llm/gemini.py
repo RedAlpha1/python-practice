@@ -1,11 +1,15 @@
 """Gemini backend: turns provider details into the types in ai_lab.llm.schemas."""
 
+import hashlib
+import json
+import logging
 import math
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from functools import cache
-from typing import assert_never
+from pathlib import Path
+from typing import Literal, assert_never
 
 import httpx
 from google import genai
@@ -35,6 +39,8 @@ from ai_lab.llm.schemas import (
 from ai_lab.llm.usage import record
 from ai_lab.resilience import Timer
 
+logger = logging.getLogger(__name__)
+
 _FINISH_MAP: dict[types.FinishReason, FinishReason] = {
     types.FinishReason.STOP: "stop",
     types.FinishReason.MAX_TOKENS: "max_tokens",
@@ -47,7 +53,14 @@ _ROLE_MAP = {"user": "user", "assistant": "model"}
 
 @cache
 def _client() -> genai.Client:
-    return genai.Client(api_key=get_settings().gemini_api_key.get_secret_value())
+    settings = get_settings()
+    return genai.Client(
+        api_key=settings.gemini_api_key.get_secret_value(),
+        # A timeout surfaces as httpx.TimeoutException -> LLMError -> retried.
+        http_options=types.HttpOptions(
+            timeout=round(settings.request_timeout_s * 1000)
+        ),
+    )
 
 
 def _normalize_finish(reason: types.FinishReason | None) -> FinishReason:
@@ -410,3 +423,105 @@ def ask_structured[T: BaseModel](
             raw=text,
             response=response,
         ) from e
+
+
+# --- Embeddings -------------------------------------------------------------
+
+EmbedKind = Literal["query", "document"]
+
+# gemini-embedding-2 takes the task as a text prefix (no task_type parameter).
+# A query and the documents it should find are embedded differently on purpose.
+_EMBED_PREFIX: dict[EmbedKind, str] = {
+    "query": "task: search result | query: ",
+    "document": "title: none | text: ",
+}
+
+# Most texts the API accepts in one embed call.
+EMBED_BATCH_SIZE = 100
+
+# path -> {key: vector}. Loaded from disk once per process, then kept in step.
+_embed_cache: dict[Path, dict[str, list[float]]] = {}
+
+
+def _embed_key(model: str, kind: str, text: str) -> str:
+    # \0 cannot appear in a model name or kind, so no two triples join the same way.
+    return hashlib.sha256(f"{model}\0{kind}\0{text}".encode()).hexdigest()
+
+
+def _load_embed_cache(path: Path) -> dict[str, list[float]]:
+    """key -> vector. A half-written last line (crash mid-write) is skipped."""
+    if path in _embed_cache:
+        return _embed_cache[path]
+    vectors: dict[str, list[float]] = {}
+    if path.exists():
+        with open(path, encoding="utf-8") as f:
+            for lineno, line in enumerate(f, start=1):
+                try:
+                    entry = json.loads(line)
+                    vectors[entry["key"]] = entry["vector"]
+                except (json.JSONDecodeError, KeyError, TypeError):
+                    logger.warning(
+                        "Skipping %s line %d: not a cache entry", path, lineno
+                    )
+    _embed_cache[path] = vectors
+    return vectors
+
+
+@retry_llm()
+def _embed_batch(texts: list[str], model: str) -> list[list[float] | None]:
+    """One API call. Each text is its own Content: a bare list[str] would be packed
+    into ONE Content, and gemini-embedding-2 would return a single vector for all."""
+    contents = [types.Content(parts=[types.Part(text=t)]) for t in texts]
+    with Timer("embed"), _translate_errors():
+        resp = _client().models.embed_content(model=model, contents=contents)
+    return [e.values for e in resp.embeddings or []]
+
+
+def embed(
+    texts: list[str], kind: EmbedKind, *, prefixed: bool = True
+) -> list[list[float]]:
+    """One vector per text, in order. kind="query" for what a user searches with,
+    "document" for what gets searched; the prefix for each is added here.
+
+    Every vector is cached on disk by (model, kind, text): a text is sent to the
+    API once, ever. Missing texts go in batches of EMBED_BATCH_SIZE, and each
+    batch is saved as soon as it arrives, so a failure keeps the finished ones.
+
+    prefixed=False sends the bare text, for measuring what the prefixes are worth.
+    """
+    settings = get_settings()
+    model = settings.embed_model
+    path = settings.embed_cache_path
+    cache = _load_embed_cache(path)
+
+    # Without a prefix, query and document are the same input: one "raw" key for
+    # both. Prefixed keys stay as they were, so the existing cache stays valid.
+    cache_kind = kind if prefixed else "raw"
+    prefix = _EMBED_PREFIX[kind] if prefixed else ""
+    keys = [_embed_key(model, cache_kind, t) for t in texts]
+    # dict, not set: keeps the first-seen order and sends each duplicate once.
+    missing = {k: t for k, t in zip(keys, texts, strict=True) if k not in cache}
+    todo = list(missing.items())
+
+    if todo:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    for start in range(0, len(todo), EMBED_BATCH_SIZE):
+        batch = todo[start : start + EMBED_BATCH_SIZE]
+        vectors = _embed_batch([prefix + t for _, t in batch], model)
+        # Checked outside _embed_batch: a wrong count is not worth a retry.
+        if len(vectors) != len(batch) or any(v is None for v in vectors):
+            raise LLMError(f"got {len(vectors)} vectors for {len(batch)} texts")
+        with open(path, "a", encoding="utf-8") as f:
+            for (key, _), vector in zip(batch, vectors, strict=True):
+                assert vector is not None
+                # No text in the file: the hash is the key, and documents may be private.
+                entry = {
+                    "key": key,
+                    "model": model,
+                    "kind": cache_kind,
+                    "vector": vector,
+                }
+                f.write(json.dumps(entry) + "\n")
+                cache[key] = vector
+
+    return [cache[k] for k in keys]

@@ -15,11 +15,8 @@ from ai_lab.llm.schemas import (
 )
 from ai_lab.llm.tools import ToolLoopError, ToolRunResult, run_with_tools
 from ai_lab.models import Conversation, append_conversation
+from ai_lab.prompts import ASSISTANT_SYSTEM as SYSTEM
 
-SYSTEM = (
-    "You are a helpful assistant. Use get_time for any question about the current time. "
-    "Use search_sessions when the user asks about their past chats. Keep answers short."
-)
 USAGE_PATH = Path("data/llm_calls.jsonl")
 HELP = "Commands: /reset clears the history, /exit saves the chat and quits."
 

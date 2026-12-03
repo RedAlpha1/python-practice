@@ -1,0 +1,11 @@
+{"text": "Uniform ke 500 rupay kaat liye bina bataye", "intent": "complaint", "city": null}
+{"text": "payment 10 din late hai", "intent": "complaint", "city": null}
+{"text": "Recruiter ne interview ke baad phone hi nahi uthaya", "intent": "complaint", "city": null}
+{"text": "Bank passbook ki photo teesri baar reject ho gayi, ab kya bheju yaar, pagal kar diya", "intent": "documents", "city": null}
+{"text": "Driving licence ki photo kaise upload karu", "intent": "documents", "city": null}
+{"text": "Onboarding kab start hogi meri?", "intent": "application_status", "city": null}
+{"text": "Joining letter kab aayega?", "intent": "application_status", "city": null}
+{"text": "Night shift ka extra milta hai kya?", "intent": "salary_query", "city": null}
+{"text": "Gurgaon", "intent": "apply", "city": "Gurugram"}
+{"text": "Kolkata me delivery ka kaam milega?", "intent": "apply", "city": "Kolkata"}
+{"text": "Mera phone recharge kar doge?", "intent": "other", "city": null}
