@@ -1,0 +1,34 @@
+# Local Postgres with the pgvector extension, for development only.
+#
+#   docker compose up -d      # start (first start also runs sql/*.sql)
+#   docker compose ps         # is it healthy?
+#   docker compose down       # stop, keep data
+#   docker compose down -v    # stop AND delete all data (re-runs sql/ next start)
+
+services:
+  db:
+    # Pinned: pgvector 0.8.7 on Postgres 18. A bare "latest" could jump to a new
+    # major version on the next pull and refuse to open the old data files.
+    image: pgvector/pgvector:0.8.7-pg18
+    environment:
+      # Local-only credentials; DATABASE_URL in config.py must match.
+      POSTGRES_USER: ai_lab
+      POSTGRES_PASSWORD: ai_lab
+      POSTGRES_DB: ai_lab
+    ports:
+      # 127.0.0.1: reachable from this Mac only, not from the network.
+      # Host 5433 -> container 5432: a Homebrew Postgres already uses 5432 here.
+      - "127.0.0.1:5433:5432"
+    volumes:
+      # Postgres 18 images keep data under /var/lib/postgresql (not .../data).
+      - pgdata:/var/lib/postgresql
+      # Files here run once, in name order, when the data volume is empty.
+      - ./sql:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ai_lab -d ai_lab"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+volumes:
+  pgdata:
