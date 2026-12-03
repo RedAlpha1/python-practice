@@ -10,6 +10,7 @@ requires-python = ">=3.13"
 dependencies = [
     "anthropic>=1.15.0",
     "google-genai>=2.31.0",
+    "numpy>=2.5.5",
     "pydantic>=2.14.1",
     "pydantic-settings>=2.16.0",
 ]
