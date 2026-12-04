@@ -131,3 +131,94 @@ To re-run after building the index: q01 with `category="support"`, k=3.
 Expected now: 2 rows (f28, f29). Watch whether HNSW still returns both.
 (pgvector 0.8 has `hnsw.iterative_scan` to keep searching when the filter
 removes too many: try it if rows go missing.)
+
+## Task 5: HNSW index
+
+`sql/004`: `CREATE INDEX ... USING hnsw (embedding halfvec_cosine_ops)`, with
+pgvector's defaults (m = 16 links per node, ef_construction = 64).
+
+Experiment (`scripts/hnsw_experiment.py`): the 24 eval queries, k = 3, against
+exact search (index turned off). Vary `hnsw.ef_search`, the size of the
+candidate shortlist the index walks with. Index use is forced with
+`enable_seqscan = off`, because on 30 rows Postgres would rather not use it.
+
+### Predictions (written before running)
+
+1. **Without forcing, Postgres ignores the index.** 30 rows fit in a few
+   pages; reading them all is cheaper than walking a graph. EXPLAIN: Seq Scan.
+2. **ef_search = 40 (default): identical to exact.** 40 ≥ 30 rows, so the
+   shortlist can hold the whole table. recall@3 = 1.00, and q01 filtered to
+   `support` still returns both rows (f28, f29).
+3. **Small ef_search loses rows.** The index returns at most ef_search rows,
+   so ef_search = 1 or 2 gives fewer than k = 3 even without a filter.
+   recall@3 about 0.95 at ef_search = 10, about 0.85 at 5.
+4. **Filter + small ef_search loses the category.** q01's support FAQs rank
+   around 7th-12th overall, so with ef_search = 5 the shortlist holds none of
+   them: `support` returns **0 rows**; with 10, **1 row**.
+5. **`hnsw.iterative_scan = relaxed_order` fixes it:** the index keeps walking
+   until the filter has k rows (or the table runs out), so `support` is back
+   to 2 rows even at ef_search = 5.
+6. **Index size:** 30 vectors × 6 KB (3072 × 2 bytes) ≈ 180 KB, plus the
+   graph links: about **250 KB**.
+
+### Results (`uv run python -m scripts.hnsw_experiment`)
+
+```
+index size 248 kB, table incl. indexes 584 kB
+planner's own choice: Limit -> Sort -> Seq Scan on faq_chunks
+
+exact: q01 support -> ['f28', 'f29'], support rows over all queries 48
+
+ef_search  rows/q  recall@3   support: q01 rows, all-query rows   (+ iterative_scan)
+        1    1.00      0.33   0,  3/48          (2, 48/48)
+        2    2.00      0.67   0,  3/48          (2, 48/48)
+        3    3.00      1.00   0,  5/48          (2, 48/48)
+        5    3.00      1.00   1,  7/48          (2, 48/48)
+       10    3.00      1.00   1, 20/48          (2, 48/48)
+       20    3.00      1.00   2, 37/48          (2, 48/48)
+       40    3.00      1.00   2, 48/48          (2, 48/48)
+```
+
+| # | Prediction | Actual |
+|---|---|---|
+| 1 | planner ignores the index on 30 rows | ✓ Seq Scan + Sort |
+| 2 | ef_search 40 = exact, q01 support 2 rows | ✓ recall 1.00, 2 rows |
+| 3 | ef_search < k returns fewer rows | ✓ 1 row at 1, 2 rows at 2 |
+| 3 | recall@3 ≈ 0.95 at 10, ≈ 0.85 at 5 | ✗ **1.00** at every ef_search ≥ 3 |
+| 4 | q01 support: 0 rows at 5, 1 at 10 | ~ **1** at 5, 1 at 10, 2 from 20 |
+| 5 | iterative_scan restores the category | ✓ 48/48 at every ef_search, even 1 |
+| 6 | index ≈ 250 KB | ✓ 248 kB |
+
+### What I learned
+
+1. **The filter problem is real, and it hits before recall drops.** At
+   ef_search = 10, unfiltered results are perfect (recall 1.00), yet the
+   `support` filter returns only 20 of its 48 rows over all queries: 58%
+   missing. Recall on unfiltered queries says nothing about filtered ones.
+   The index shortlists the top ef_search rows of the *whole table*, then the
+   WHERE removes the other categories; the smaller the category, the more it
+   loses.
+2. **Default ef_search = 40 only "works" because the table is 30 rows.** The
+   shortlist holds the whole table. At 10,000 rows, a 2-in-30 category
+   filtered from a 40-row shortlist would lose rows constantly.
+3. **`hnsw.iterative_scan = relaxed_order` is the fix to reach for.** It keeps
+   walking the graph until the filter has k rows, and it restored 48/48 even
+   at ef_search = 1. Cost: more of the graph visited on selective filters.
+   (`relaxed_order` may return rows slightly out of order; `strict_order`
+   keeps exact order at more cost.)
+4. **I was too pessimistic about recall.** With 30 nodes and m = 16 links each,
+   almost every node is one or two hops from the entry point, so even a
+   3-candidate walk finds the true top 3. Recall drops come with size, not here.
+5. **On a small table the planner is right to skip the index.** It costs
+   248 kB (bigger than the 30 vectors' data) and isn't used. The tests have to
+   force it (`enable_seqscan`, `enable_bitmapscan`, `enable_sort` off) just to
+   check that the query *shape* allows HNSW. The planner also preferred the
+   (faq_id, model, chunk_index) btree plus a sort over HNSW when only seq scan
+   was disabled.
+
+### What to set for real use
+
+`SET hnsw.iterative_scan = relaxed_order` on any connection that runs filtered
+searches. Not done in `search_pg` yet: on 30 rows the index is never chosen, so
+there is nothing to measure. Revisit when the table is big enough for the
+planner to pick HNSW on its own.

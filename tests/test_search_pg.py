@@ -145,3 +145,43 @@ def test_filter_and_model_combine(conn):
     hits = search_pg(conn, EAST, k=10, model="m1", category="pay")
 
     assert [h.faq_id for h in hits] == ["east"]
+
+
+# --- HNSW index (Task 5) -----------------------------------------------------
+
+
+def force_hnsw(conn) -> None:
+    """For the current transaction only: make every plan but HNSW look awful."""
+    for setting in ("enable_seqscan", "enable_bitmapscan", "enable_sort"):
+        conn.execute(f"SET LOCAL {setting} = off")
+
+
+@pytest.mark.parametrize("category", [None, "documents"])
+def test_search_query_can_use_the_hnsw_index(conn, category):
+    """If ORDER BY stops being `embedding <=> q`, the index is silently skipped.
+
+    On a tiny table the planner prefers a full scan, or the (faq_id, model,
+    chunk_index) btree to find model = 'm1' followed by a sort. HNSW's point is
+    returning rows already in distance order, so turn off scans AND sorting to
+    see whether it can serve the query at all.
+    """
+    from pgvector import HalfVector
+
+    from ai_lab import pg_search as P
+
+    sql = P.SELECT_ROWS + (P.CATEGORY_FILTER if category else "") + P.ORDER
+    params = {"q": HalfVector(EAST), "model": "m1", "k": 3, "category": category}
+    with conn.transaction(force_rollback=True):
+        force_hnsw(conn)
+        plan = "\n".join(r[0] for r in conn.execute("EXPLAIN " + sql, params))
+
+    assert "faq_chunks_embedding_hnsw" in plan
+
+
+def test_index_scan_gives_the_exact_answer_on_a_small_table(conn):
+    exact = search_pg(conn, EAST, k=4, model="m1")
+    with conn.transaction(force_rollback=True):
+        force_hnsw(conn)
+        indexed = search_pg(conn, EAST, k=4, model="m1")
+
+    assert [h.faq_id for h in indexed] == [h.faq_id for h in exact]
