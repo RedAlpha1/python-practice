@@ -30,6 +30,13 @@ DOC_VECS = {
     "northeast": unit((0, 1), (1, 1)),
     "west": unit((0, -1)),
 }
+# "east" plays the salary FAQ: a query pointing east is a salary question.
+CATEGORY = {
+    "east": "pay",
+    "north": "documents",
+    "northeast": "documents",
+    "west": "work",
+}
 
 
 def faq(id: str, category: str | None = None) -> Faq:
@@ -41,7 +48,7 @@ def conn(empty_db_url):
     apply_migrations(empty_db_url)
     with psycopg.connect(empty_db_url) as c:
         register_vector(c)
-        faqs = [faq(i) for i in DOC_VECS]
+        faqs = [faq(i, CATEGORY[i]) for i in DOC_VECS]
         L.load(
             c,
             faqs,
@@ -69,7 +76,9 @@ def test_returns_only_k(conn):
 def test_hit_carries_chunk_and_content(conn):
     hit = search_pg(conn, EAST, k=1, model="m1")[0]
 
-    assert hit == PgHit(faq_id="east", chunk_index=0, content="east\n", score=hit.score)
+    assert hit == PgHit(
+        faq_id="east", chunk_index=0, content="east\n", category="pay", score=hit.score
+    )
 
 
 def test_only_rows_of_the_given_model(conn):
@@ -99,3 +108,40 @@ def test_wrong_query_length_is_an_error(conn):
 def test_k_must_be_positive(conn):
     with pytest.raises(ValueError, match="k"):
         search_pg(conn, EAST, k=0, model="m1")
+
+
+# --- category filter (Task 4) ----------------------------------------------
+
+
+def test_filter_never_returns_another_category(conn):
+    for category in ("pay", "documents", "work"):
+        hits = search_pg(conn, EAST, k=10, model="m1", category=category)
+        assert hits
+        assert {h.category for h in hits} == {category}
+
+
+def test_salary_query_filtered_to_documents_gets_best_documents_faq(conn):
+    assert search_pg(conn, EAST, k=1, model="m1")[0].faq_id == "east"  # salary
+
+    hits = search_pg(conn, EAST, k=2, model="m1", category="documents")
+
+    assert [h.faq_id for h in hits] == ["northeast", "north"]
+    assert hits[0].score == pytest.approx(1 / math.sqrt(2), abs=1e-3)
+
+
+def test_category_smaller_than_k_returns_fewer_rows(conn):
+    hits = search_pg(conn, EAST, k=3, model="m1", category="work")
+
+    assert [h.faq_id for h in hits] == ["west"]
+
+
+def test_unknown_category_is_empty_not_an_error(conn):
+    assert search_pg(conn, EAST, k=3, model="m1", category="nope") == []
+
+
+def test_filter_and_model_combine(conn):
+    L.load(conn, [faq("pay2", "pay")], embed_fn=lambda t, kind: [EAST], model="m2")
+
+    hits = search_pg(conn, EAST, k=10, model="m1", category="pay")
+
+    assert [h.faq_id for h in hits] == ["east"]

@@ -6,6 +6,9 @@ from pydantic import BaseModel
 
 FAQ_PATH = Path("data/faq.jsonl")
 
+# The only category names allowed in faq.jsonl (tests/test_faq.py enforces it).
+CATEGORIES = frozenset({"apply", "documents", "pay", "work", "account", "support"})
+
 
 class Faq(BaseModel):
     id: str

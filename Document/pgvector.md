@@ -77,3 +77,57 @@ operator), so both sides are rounded. Postgres' own float arithmetic adds the re
    the gap is above ~4e-5, which includes every top 3.
 3. **Parity tests for vectors need a tolerance on ranks too**, not just scores:
    compare top-k, or treat swaps between near-equal scores as equal.
+
+## Task 4: filtered search
+
+`search_pg(conn, query, k, category="documents")` adds `AND category = %s`
+to the WHERE clause, only when a category is given.
+
+**Categories checked first:** all 30 FAQs have one, 6 names, all lowercase,
+same in `faq.jsonl` and in the table. `ai_lab.faq.CATEGORIES` is the allowed
+list, and `tests/test_faq.py` fails on a typo or a missing category.
+
+**Lines it took:** 3 lines of code for the filter (the SQL fragment, the
+parameter, adding the fragment when a category is given), plus 3 to return
+`category` with each hit.
+
+In NumPy the same feature means: a `categories` list kept in the same order as
+the matrix rows, a boolean mask, searching `matrix[mask]`, and mapping the
+result positions back through `np.flatnonzero(mask)` to the real FAQ indexes.
+Every time a row is added or removed, the list and the matrix must change
+together or every result is silently wrong. In SQL the category lives in the
+same row as the vector, so it can't drift. That is the argument for keeping
+vectors in the database with the rest of the data.
+
+### Real query: q01 "paise kab aayenge account mein"
+
+| category | k | rows | results |
+|---|---|---|---|
+| none | 3 | 3 | f05/pay 0.668, f24/pay 0.667, f18/account 0.616 |
+| documents | 3 | 3 | f02 0.613, f03 0.595, f04 0.580 |
+| support | 3 | **2** | f28 0.605, f29 0.572 (only 2 support FAQs) |
+| payments | 3 | **0** | `[]` |
+
+### What I learned
+
+1. **Filtering changes the question.** With `documents`, the best "salary"
+   answer is f02 at 0.613. It's the best *within the scope*, not a good answer.
+   Scores under a filter must be read with the no-answer threshold in mind
+   (0.687 in Phase 3): none of these would pass it.
+2. **An unknown category is silent.** `payments` (the name I'd have guessed)
+   gives `[]`, the same as "nothing relevant". `search_pg` keeps that behaviour
+   as specified, but whatever takes a category from a user must check it
+   against `CATEGORIES` first, or a typo looks like an empty result.
+
+### For Task 5: filters + HNSW
+
+Without an index (now), filtering is exact: Postgres scores every row of the
+category. With HNSW, the index first collects its nearest candidates from the
+**whole** table (`hnsw.ef_search`, default 40), and the WHERE removes the
+other categories afterwards. A small category like `support` (2 of 30) can
+then come back with fewer rows than it has, or none.
+
+To re-run after building the index: q01 with `category="support"`, k=3.
+Expected now: 2 rows (f28, f29). Watch whether HNSW still returns both.
+(pgvector 0.8 has `hnsw.iterative_scan` to keep searching when the filter
+removes too many: try it if rows go missing.)
