@@ -1,9 +1,10 @@
 # Local Postgres with the pgvector extension, for development only.
 #
-#   docker compose up -d      # start (first start also runs sql/*.sql)
+#   docker compose up -d                  # start
+#   uv run python scripts/migrate.py      # then create/upgrade the schema
 #   docker compose ps         # is it healthy?
 #   docker compose down       # stop, keep data
-#   docker compose down -v    # stop AND delete all data (re-runs sql/ next start)
+#   docker compose down -v    # stop AND delete all data (run migrate.py again)
 
 services:
   db:
@@ -22,8 +23,8 @@ services:
     volumes:
       # Postgres 18 images keep data under /var/lib/postgresql (not .../data).
       - pgdata:/var/lib/postgresql
-      # Files here run once, in name order, when the data volume is empty.
-      - ./sql:/docker-entrypoint-initdb.d:ro
+      # No sql/ mount: scripts/migrate.py is the only way the schema changes,
+      # so every applied file is recorded in schema_migrations.
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ai_lab -d ai_lab"]
       interval: 2s

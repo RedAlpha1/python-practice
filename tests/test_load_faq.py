@@ -9,14 +9,11 @@ import numpy as np
 import psycopg
 import pytest
 from pgvector.psycopg import register_vector
-from psycopg.conninfo import make_conninfo
 
-from ai_lab.config import get_settings
 from ai_lab.db import apply_migrations
 from ai_lab.faq import Faq
 from scripts import load_faq as L
 
-TEST_DB = "ai_lab_test"
 DIMS = 3072
 
 
@@ -31,18 +28,9 @@ def fake_embed(texts: list[str], kind: str) -> list[list[float]]:
 
 
 @pytest.fixture
-def conn():
-    url = get_settings().database_url.get_secret_value()
-    try:
-        admin = psycopg.connect(url, autocommit=True, connect_timeout=2)
-    except psycopg.OperationalError:
-        pytest.skip("Postgres not running (docker compose up -d)")
-    with admin:
-        admin.execute(f"DROP DATABASE IF EXISTS {TEST_DB} WITH (FORCE)")
-        admin.execute(f"CREATE DATABASE {TEST_DB}")
-    test_url = make_conninfo(url, dbname=TEST_DB)
-    apply_migrations(test_url)
-    with psycopg.connect(test_url) as c:
+def conn(empty_db_url):
+    apply_migrations(empty_db_url)
+    with psycopg.connect(empty_db_url) as c:
         register_vector(c)
         yield c
 
@@ -105,13 +93,14 @@ def test_another_model_gets_its_own_rows(conn):
     assert rows == [("m1", 3), ("m2", 3)]
 
 
-def test_rows_store_text_category_model_and_dims(conn):
+def test_rows_store_text_category_model_dims_and_chunk_index(conn):
     L.load(conn, FAQS, embed_fn=fake_embed, model="m1")
 
     row = conn.execute(
-        "SELECT content, category, model, dims FROM faq_chunks WHERE faq_id = 'f01'"
+        """SELECT content, category, model, dims, chunk_index
+           FROM faq_chunks WHERE faq_id = 'f01'"""
     ).fetchone()
-    assert row == (FAQS[0].text, "apply", "m1", DIMS)
+    assert row == (FAQS[0].text, "apply", "m1", DIMS, 0)
 
 
 def test_failed_load_writes_nothing(conn):

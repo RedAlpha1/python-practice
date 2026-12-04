@@ -1,14 +1,12 @@
 -- 001: pgvector extension and the FAQ chunk table.
--- Runs automatically on the first `docker compose up` (empty volume).
-
-BEGIN;
+-- Applied by scripts/migrate.py, which wraps each file in a transaction.
 
 CREATE EXTENSION IF NOT EXISTS vector;
 
 CREATE TABLE IF NOT EXISTS faq_chunks (
     id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     faq_id     text        NOT NULL,          -- e.g. "f05" from data/faq.jsonl
-    content    text        NOT NULL,          -- the exact text that was embedded
+    content    text        NOT NULL,          -- embedded text, BEFORE embed()'s prefix (see 003)
     category   text,                          -- optional, for filtering later
     -- Vectors from different models are not comparable (Phase 3), so every row
     -- says which model made it. Queries must filter on it.
@@ -20,5 +18,3 @@ CREATE TABLE IF NOT EXISTS faq_chunks (
     created_at timestamptz NOT NULL DEFAULT now(),
     CONSTRAINT dims_match_embedding CHECK (vector_dims(embedding) = dims)
 );
-
-COMMIT;

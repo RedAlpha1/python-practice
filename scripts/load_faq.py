@@ -20,16 +20,17 @@ from ai_lab.llm import embed
 
 EmbedFn = Callable[..., list[list[float]]]
 
-# (faq_id, model) is unique (sql/002). On a clash, overwrite the row, but only
-# if something actually changed: the WHERE makes an identical rerun a no-op,
+# (faq_id, model, chunk_index) is unique (sql/003). On a clash, overwrite the
+# row, but only if something actually changed: the WHERE makes a rerun a no-op,
 # so it returns no row and we can count it as "unchanged".
 #
 # xmax = 0 is a Postgres trick: a freshly inserted row has no deleting
 # transaction, an updated one does. It tells insert and update apart.
 UPSERT = """
-INSERT INTO faq_chunks (faq_id, content, category, model, dims, embedding)
-VALUES (%s, %s, %s, %s, %s, %s)
-ON CONFLICT (faq_id, model) DO UPDATE SET
+INSERT INTO faq_chunks
+    (faq_id, chunk_index, content, category, model, dims, embedding)
+VALUES (%s, %s, %s, %s, %s, %s, %s)
+ON CONFLICT (faq_id, model, chunk_index) DO UPDATE SET
     content   = EXCLUDED.content,
     category  = EXCLUDED.category,
     dims      = EXCLUDED.dims,
@@ -53,7 +54,10 @@ def load(
     embed_fn: EmbedFn = embed,
     model: str | None = None,
 ) -> LoadResult:
-    """Upsert every FAQ in ONE transaction: all rows land, or none do."""
+    """Upsert every FAQ in ONE transaction: all rows land, or none do.
+
+    An FAQ is short, so it is stored whole as chunk 0.
+    """
     model = get_settings().embed_model if model is None else model
     vectors = embed_fn([f.text for f in faqs], kind="document")
 
@@ -63,7 +67,7 @@ def load(
             arr = np.asarray(vec, dtype=np.float32)
             row = conn.execute(
                 UPSERT,
-                (faq.id, faq.text, faq.category, model, len(arr), arr),
+                (faq.id, 0, faq.text, faq.category, model, len(arr), arr),
             ).fetchone()
             if row is None:
                 continue  # identical row already there
