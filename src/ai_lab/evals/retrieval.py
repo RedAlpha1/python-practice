@@ -6,6 +6,7 @@ from each other.
 
 import math
 import re
+from dataclasses import dataclass
 from pathlib import Path
 
 from pydantic import BaseModel
@@ -158,3 +159,22 @@ def score(queries: list[Query], rankings: list[list[str]]) -> dict[str, float]:
         f"recall@{K}": sum(r is not None and r <= K for r in ranks) / n,
         "mrr": sum(1 / r for r in ranks if r is not None) / n,
     }
+
+
+@dataclass(frozen=True)
+class ThresholdCost:
+    """What one retrieval cut costs. Rule: refuse when top score < cut."""
+
+    cut: float
+    blocked: list[str]  # answerable queries refused: silent, the model never sees them
+    let_through: list[str]  # refuse queries sent on to the LLM (layer 2 must refuse)
+    calls_saved: int  # queries refused before the LLM, right or wrong
+
+
+def threshold_cost(tops: dict[str, tuple[float, bool]], cut: float) -> ThresholdCost:
+    """tops: query id -> (top score, answerable?). Ids in each list, lowest score first."""
+    by_score = sorted(tops.items(), key=lambda kv: kv[1][0])
+    blocked = [q for q, (s, a) in by_score if a and s < cut]
+    through = [q for q, (s, a) in by_score if not a and s >= cut]
+    saved = sum(s < cut for s, _ in tops.values())
+    return ThresholdCost(cut, blocked, through, saved)

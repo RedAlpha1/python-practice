@@ -81,3 +81,26 @@ def test_best_threshold_can_refuse_everything():
 
     assert t > 0.9
     assert acc == pytest.approx(2 / 3)
+
+
+def test_threshold_cost_counts_both_mistakes_and_saved_calls():
+    tops = {
+        "a1": (0.80, True),
+        "a2": (0.66, True),  # below 0.67: blocked
+        "r1": (0.55, False),
+        "r2": (0.68, False),  # above 0.67: let through
+    }
+
+    c = E.threshold_cost(tops, 0.67)
+
+    assert c.blocked == ["a2"]
+    assert c.let_through == ["r2"]
+    assert c.calls_saved == 2  # r1 and a2 never reach the LLM
+
+
+def test_threshold_cost_score_equal_to_cut_is_not_blocked():
+    c = E.threshold_cost({"a": (0.687, True), "r": (0.687, False)}, 0.687)
+
+    assert c.blocked == []
+    assert c.let_through == ["r"]
+    assert c.calls_saved == 0
