@@ -1,7 +1,7 @@
 import pytest
 
+from ai_lab.evals import intents as E
 from ai_lab.intents import PROMPTS, LabeledCase
-from scripts import evals_intents as E
 
 CASE = LabeledCase(id="1", text="hi", intent="other", city=None, split="dev")
 
@@ -61,9 +61,9 @@ def test_cache_key_without_thinking_matches_the_old_format():
 
 def test_percentile_nearest_rank():
     values = list(range(1, 21))  # 1..20
-    assert E._percentile(values, 50) == 10
-    assert E._percentile(values, 95) == 19
-    assert E._percentile([7], 95) == 7
+    assert E.percentile(values, 50) == 10
+    assert E.percentile(values, 95) == 19
+    assert E.percentile([7], 95) == 7
 
 
 def test_context_changes_the_v2_ctx_cache_key_but_not_v2():

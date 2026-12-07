@@ -1,10 +1,11 @@
 import pytest
 
-from scripts import eval_retrieval as E
+from ai_lab.evals import retrieval as E
+from ai_lab.faq import FAQ_PATH, Faq, load_faqs
 
 
-def faq(id: str, q: str, a: str = "") -> E.Faq:
-    return E.Faq(id=id, question=q, answer=a)
+def faq(id: str, q: str, a: str = "") -> Faq:
+    return Faq(id=id, question=q, answer=a)
 
 
 def query(expected: str) -> E.Query:
@@ -12,8 +13,8 @@ def query(expected: str) -> E.Query:
 
 
 def test_data_files_load_and_every_expected_id_exists():
-    faqs = E.load_jsonl(E.FAQ_PATH, E.Faq)
-    queries = E.load_jsonl(E.QUERIES_PATH, E.Query)
+    faqs = load_faqs(FAQ_PATH)
+    queries = E.load_queries()
     ids = {f.id for f in faqs}
 
     answerable = [q for q in queries if q.expected is not None]

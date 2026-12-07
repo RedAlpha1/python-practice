@@ -17,6 +17,11 @@ class Settings(BaseSettings):
     # One JSON line per vector. Vectors are never re-fetched, so do not delete it
     # casually: rebuilding a big corpus costs real quota.
     embed_cache_path: Path = Path("data/cache/embeddings.jsonl")
+    # Matches docker-compose.yml. SecretStr: it holds a password, so it must not
+    # show up in logs or reprs. Override with DATABASE_URL in .env.
+    database_url: SecretStr = SecretStr(
+        "postgresql://ai_lab:ai_lab@127.0.0.1:5433/ai_lab"
+    )
 
 
 @cache

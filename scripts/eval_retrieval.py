@@ -7,172 +7,20 @@ Embeddings come from embed(), so they are cached: a rerun makes no API calls.
 """
 
 import argparse
-import math
-import re
-from pathlib import Path
 
-from pydantic import BaseModel
-
+from ai_lab.evals.retrieval import (
+    K,
+    Query,
+    best_threshold,
+    keyword_rank,
+    load_queries,
+    margin,
+    rank_of,
+    score,
+)
+from ai_lab.faq import Faq, load_faqs
 from ai_lab.llm import embed
 from ai_lab.vectors import search
-
-FAQ_PATH = Path("data/faq.jsonl")
-QUERIES_PATH = Path("data/evals/retrieval.jsonl")
-K = 3
-
-# Words that match everywhere and say nothing about the topic.
-STOPWORDS = frozenset(
-    [
-        "a",
-        "an",
-        "the",
-        "i",
-        "my",
-        "me",
-        "is",
-        "are",
-        "am",
-        "do",
-        "does",
-        "did",
-        "to",
-        "of",
-        "in",
-        "on",
-        "for",
-        "and",
-        "or",
-        "it",
-        "is",
-        "be",
-        "can",
-        "how",
-        "what",
-        "when",
-        "which",
-        "who",
-        "will",
-        "just",
-        "if",
-        "they",
-        "you",
-        "your",
-        "with",
-        "from",
-        "this",
-        "that",
-        "hai",
-        "hain",
-        "ka",
-        "ki",
-        "ke",
-        "ko",
-        "se",
-        "mein",
-        "me",
-        "mujhe",
-        "mera",
-        "mere",
-        "kya",
-        "kaise",
-        "koi",
-        "toh",
-        "nahi",
-        "raha",
-        "rahi",
-        "karna",
-        "karte",
-        "kar",
-    ]
-)
-
-
-class Faq(BaseModel):
-    id: str
-    question: str
-    answer: str
-
-    @property
-    def text(self) -> str:
-        return f"{self.question}\n{self.answer}"
-
-
-class Query(BaseModel):
-    id: str
-    query: str
-    expected: str | None  # None: the FAQ has no answer, the bot should refuse
-    lang: str
-    note: str = ""
-
-
-def load_jsonl[T: BaseModel](path: Path, model: type[T]) -> list[T]:
-    with open(path, encoding="utf-8") as f:
-        return [model.model_validate_json(line) for line in f if line.strip()]
-
-
-def tokens(text: str) -> set[str]:
-    return {w for w in re.findall(r"\w+", text.lower()) if w not in STOPWORDS}
-
-
-def keyword_rank(query: str, faqs: list[Faq]) -> list[str]:
-    """All FAQ ids, most shared words first. sorted() is stable: ties keep FAQ order."""
-    q = tokens(query)
-    if not q:
-        return [f.id for f in faqs]
-    scores = [len(q & tokens(f.text)) / len(q) for f in faqs]
-    order = sorted(range(len(faqs)), key=lambda i: -scores[i])
-    return [faqs[i].id for i in order]
-
-
-def rank_of(expected: str, ranking: list[str]) -> int | None:
-    """1-based position of the expected id, None if absent."""
-    return ranking.index(expected) + 1 if expected in ranking else None
-
-
-def margin(expected: str, hits: list[tuple[str, float]]) -> float:
-    """Expected FAQ's score minus the best wrong one's. Negative = it lost.
-
-    Finer than rank: with every query at rank 1, margin still shows how close
-    the wrong answer came.
-    """
-    right = next(s for i, s in hits if i == expected)
-    wrong = max(s for i, s in hits if i != expected)
-    return right - wrong
-
-
-def best_threshold(
-    answer_tops: list[float], refuse_tops: list[float]
-) -> tuple[float, float]:
-    """The top-score cutoff that best splits answer from refuse: (threshold, accuracy).
-
-    Rule: answer when top score >= threshold. Tries every observed score, plus one
-    just above the highest (refuse everything). Ties: the lowest threshold wins.
-    """
-    everything = answer_tops + refuse_tops
-    candidates = sorted(everything) + [math.nextafter(max(everything), math.inf)]
-    total = len(everything)
-
-    def accuracy(t: float) -> float:
-        right = sum(s >= t for s in answer_tops) + sum(s < t for s in refuse_tops)
-        return right / total
-
-    best = max(candidates, key=lambda t: (accuracy(t), -t))
-    return best, accuracy(best)
-
-
-def score(queries: list[Query], rankings: list[list[str]]) -> dict[str, float]:
-    """Ranking quality over answerable queries only."""
-    ranks = [
-        rank_of(q.expected, r)
-        for q, r in zip(queries, rankings, strict=True)
-        if q.expected is not None
-    ]
-    n = len(ranks)
-    return {
-        "recall@1": sum(r == 1 for r in ranks) / n,
-        f"recall@{K}": sum(r is not None and r <= K for r in ranks) / n,
-        "mrr": sum(1 / r for r in ranks if r is not None) / n,
-    }
 
 
 def main() -> None:
@@ -181,8 +29,8 @@ def main() -> None:
     args = parser.parse_args()
     prefixed = not args.no_prefixes
 
-    faqs = load_jsonl(FAQ_PATH, Faq)
-    everything = load_jsonl(QUERIES_PATH, Query)
+    faqs = load_faqs()
+    everything = load_queries()
     queries = [q for q in everything if q.expected is not None]
     no_answer = [q for q in everything if q.expected is None]
     ids = [f.id for f in faqs]
