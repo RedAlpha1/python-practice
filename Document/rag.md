@@ -159,3 +159,20 @@ real.
 3. **Refusing in code costs nothing; refusing in the model costs a call.**
    Each of these 4 was ~500 tokens and ~1 s, plus one 503 retry. That's the
    price of option B, and it's small at this traffic.
+
+### Fix: refusals in the user's language
+
+The language rule went into three places: the refusal rule in RULES ("in the
+user's language", "Refusals too"), a fourth line in RULES_AGAIN, and the
+`answer` field description, where English wording ("saying the FAQ doesn't
+cover this") had probably been copied as it was. RULES_AGAIN now has 4 lines,
+not 3, because this is the rule that failed.
+
+**Prediction:** n07 and n09 rerun: both still refused, both in Hinglish.
+
+**Result (2 calls):** both refused, both in Hinglish now. n07: "Yeh FAQ iske
+bare mein nahi batata." n09: "Yeh FAQ iske baare mein nahi batata." ✓
+
+Caveat: one run each, before and after. Part of the earlier English could
+have been sampling randomness and not the prompt. The Task 3 eval reruns
+every refusal and will show whether this holds.

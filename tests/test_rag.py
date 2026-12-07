@@ -476,3 +476,13 @@ def test_answer_logs_retrieved_ids_and_scores(caplog):
 
     assert "ids=['f05', 'f24'] scores=[0.71, 0.62]" in caplog.text
     assert "outcome=answered" in caplog.text
+
+
+def test_language_rule_covers_refusals_everywhere_the_model_reads():
+    # Task 2 Step 5: Hinglish questions were refused in English. The rule must
+    # sit in the system rules, the repeated rules and the field description.
+    desc = RagAnswer.model_json_schema()["properties"]["answer"]["description"]
+
+    assert "Refusals too" in RULES
+    assert "refusals too" in RULES_AGAIN
+    assert "same language as the question" in desc
