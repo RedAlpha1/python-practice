@@ -7,10 +7,10 @@ import psycopg
 import pytest
 from pgvector.psycopg import register_vector
 
+from ai_lab import faq_store as L
 from ai_lab.db import apply_migrations
 from ai_lab.faq import Faq
 from ai_lab.pg_search import PgHit, search_pg
-from scripts import load_faq as L
 
 DIMS = 3072
 

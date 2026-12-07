@@ -29,7 +29,7 @@ call in the whole eval):
 - Margin changes by less than 1e-4: still +0.001 to 3 decimals.
 - What would flip it: a margin under ~1e-5. None of the 15 is that close.
 
-### Results (`uv run python -m scripts.parity_pg`)
+### Results (`uv run python scripts/parity_pg.py`)
 
 ```
 q01 numpy: rank 1, margin +0.001452, top 3 f05 f24 f18, top score 0.668138
@@ -161,7 +161,7 @@ candidate shortlist the index walks with. Index use is forced with
 6. **Index size:** 30 vectors × 6 KB (3072 × 2 bytes) ≈ 180 KB, plus the
    graph links: about **250 KB**.
 
-### Results (`uv run python -m scripts.hnsw_experiment`)
+### Results (`uv run python scripts/hnsw_experiment.py`)
 
 ```
 index size 248 kB, table incl. indexes 584 kB

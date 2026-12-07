@@ -1,24 +1,24 @@
 """Task 3: does search_pg() rank like the NumPy search()? All eval queries.
 
     docker compose up -d && uv run python scripts/load_faq.py
-    uv run python -m scripts.parity_pg     # -m: it imports scripts.eval_retrieval
+    uv run python scripts/parity_pg.py
 
 Both sides use the same cached vectors, so this makes no API calls.
 """
 
 from ai_lab.db import connect
-from ai_lab.faq import load_faqs, load_jsonl
+from ai_lab.evals.retrieval import load_queries, margin
+from ai_lab.faq import load_faqs
 from ai_lab.llm import embed
 from ai_lab.pg_search import search_pg
 from ai_lab.vectors import search
-from scripts.eval_retrieval import QUERIES_PATH, Query, margin
 
 FOCUS = "q01"
 
 
 def main() -> None:
     faqs = load_faqs()
-    queries = load_jsonl(QUERIES_PATH, Query)
+    queries = load_queries()
     ids = [f.id for f in faqs]
     n = len(faqs)
 

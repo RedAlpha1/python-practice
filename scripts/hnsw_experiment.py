@@ -1,6 +1,6 @@
 """Task 5: HNSW vs exact search on the real FAQ table.
 
-    uv run python -m scripts.hnsw_experiment
+    uv run python scripts/hnsw_experiment.py
 
 Settings are SET LOCAL inside rolled-back transactions: nothing persists.
 Vectors come from the embed() cache: no API calls.
@@ -10,11 +10,11 @@ import psycopg
 from pgvector import HalfVector
 
 from ai_lab import pg_search as P
+from ai_lab.config import get_settings
 from ai_lab.db import connect
-from ai_lab.faq import load_jsonl
+from ai_lab.evals.retrieval import load_queries
 from ai_lab.llm import embed
 from ai_lab.pg_search import search_pg
-from scripts.eval_retrieval import QUERIES_PATH, Query
 
 K = 3
 EF_SEARCH = [1, 2, 3, 5, 10, 20, 40]
@@ -46,7 +46,7 @@ def plan(conn, vec, category=None) -> str:
     sql = P.SELECT_ROWS + (P.CATEGORY_FILTER if category else "") + P.ORDER
     params = {
         "q": HalfVector(vec),
-        "model": "gemini-embedding-2",
+        "model": get_settings().embed_model,
         "k": K,
         "category": category,
     }
@@ -57,7 +57,7 @@ def plan(conn, vec, category=None) -> str:
 
 
 def main() -> None:
-    queries = load_jsonl(QUERIES_PATH, Query)
+    queries = load_queries()
     vecs = embed([q.query for q in queries], kind="query")
     q01 = next(i for i, q in enumerate(queries) if q.id == "q01")
 

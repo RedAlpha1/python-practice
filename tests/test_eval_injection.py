@@ -1,6 +1,6 @@
 import pytest
 
-from scripts import eval_injection as E
+from ai_lab.evals import injection as E
 
 
 def case(**kw) -> E.InjectionCase:
