@@ -2,7 +2,9 @@
 
 import re
 
+import psycopg
 import pytest
+from pydantic import ValidationError
 
 from ai_lab.faq import load_faqs
 from ai_lab.llm import LLMError, StructuredOutputError
@@ -14,6 +16,8 @@ from ai_lab.rag import (
     SUPPORT_LINE,
     CitationError,
     RagAnswer,
+    RagResult,
+    RagUnavailable,
     Source,
     answer,
     build_rag_prompt,
@@ -156,7 +160,7 @@ def test_no_sources_says_so():
 def ans(
     answerable: bool, citations: list[str], answer: str = "7 tareekh ko."
 ) -> RagAnswer:
-    return RagAnswer(answerable=answerable, answer=answer, citations=citations)
+    return RagAnswer(answerable=answerable, answer=answer, citations=tuple(citations))
 
 
 @pytest.mark.parametrize(
@@ -204,7 +208,19 @@ def test_check_does_not_mutate_its_input():
 
     check_citations(result, IDS)
 
-    assert result.citations == ["f05"]
+    assert result.citations == ("f05",)
+
+
+def test_fallback_cannot_be_changed_in_place():
+    with pytest.raises(ValidationError):
+        FALLBACK.answer = "changed"  # pyright: ignore[reportAttributeAccessIssue]
+    assert isinstance(FALLBACK.citations, tuple)  # no .append either
+
+
+def test_check_citations_keeps_the_tuple_type():
+    # model_copy(update=) skips validation: a list would slip in otherwise.
+    assert isinstance(check_citations(ans(True, ["f05", "f05"]), IDS).citations, tuple)
+    assert isinstance(check_citations(ans(False, ["f05"]), IDS).citations, tuple)
 
 
 def test_fallback_is_a_valid_refusal():
@@ -323,10 +339,17 @@ def hits(*ids: str):
     return search
 
 
-def run(ask: Calls, search=None) -> RagAnswer:
+def raising(error: Exception):
+    def fn(*args, **kwargs):
+        raise error
+
+    return fn
+
+
+def run(ask: Calls, search=None, embed_fn=fake_embed) -> RagResult:
     return answer(
         "salary kab aayegi?",
-        embed_fn=fake_embed,
+        embed_fn=embed_fn,
         search_fn=search or hits("f05", "f24"),
         ask_fn=ask,
     )
@@ -335,40 +358,115 @@ def run(ask: Calls, search=None) -> RagAnswer:
 def test_answer_happy_path_sends_rules_as_system():
     ask = Calls(reply=ans(True, ["f05"]))
 
-    assert run(ask) == ans(True, ["f05"])
+    result = run(ask)
+
+    assert result.outcome == "answered"
+    assert result.answer == ans(True, ["f05"])
+    assert [s.faq_id for s in result.sources] == IDS
     [(prompt, system)] = ask.prompts
     assert system == RULES
     assert '<source id="f05">' in prompt and '<source id="f24">' in prompt
 
 
 def test_answer_refusal_gets_support_line():
-    ask = Calls(reply=ans(False, ["f05"], answer="FAQ mein nahi hai."))
+    result = run(Calls(reply=ans(False, ["f05"], answer="FAQ mein nahi hai.")))
 
-    result = run(ask)
-
-    assert result == ans(False, [], answer=f"FAQ mein nahi hai. {SUPPORT_LINE}")
+    assert result.outcome == "refused"
+    assert result.answer == ans(False, [], answer=f"FAQ mein nahi hai. {SUPPORT_LINE}")
 
 
 def test_answer_with_no_sources_skips_the_llm():
     ask = Calls(reply=ans(True, ["f05"]))
 
-    assert run(ask, search=hits()) == FALLBACK
+    result = run(ask, search=hits())
+
+    assert (result.answer, result.outcome) == (FALLBACK, "fallback:no_sources")
     assert ask.prompts == []
 
 
 @pytest.mark.parametrize(
-    "ask",
+    ("ask", "outcome"),
     [
-        pytest.param(Calls(reply=ans(True, ["f99"])), id="fake-citation"),
-        pytest.param(Calls(reply=ans(True, [])), id="no-citation"),
         pytest.param(
-            Calls(error=StructuredOutputError("bad json", raw="{oops")), id="bad-output"
+            Calls(reply=ans(True, ["f99"])), "fallback:citations", id="fake-citation"
         ),
-        pytest.param(Calls(error=LLMError("quota", status=429)), id="api-error"),
+        pytest.param(
+            Calls(reply=ans(True, [])), "fallback:citations", id="no-citation"
+        ),
+        pytest.param(
+            Calls(error=StructuredOutputError("bad json", raw="{oops")),
+            "fallback:bad_output",
+            id="bad-output",
+        ),
     ],
 )
-def test_answer_failures_end_in_fallback(ask):
-    assert run(ask) == FALLBACK
+def test_content_failures_return_fallback_with_their_outcome(ask, outcome):
+    result = run(ask)
+
+    assert (result.answer, result.outcome) == (FALLBACK, outcome)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "stage", "cause"),
+    [
+        pytest.param(
+            {"embed_fn": raising(LLMError("quota", status=429))},
+            "embed",
+            LLMError,
+            id="embed-api-down",
+        ),
+        pytest.param(
+            {"search": raising(psycopg.OperationalError("connection refused"))},
+            "search",
+            psycopg.OperationalError,
+            id="db-down",
+        ),
+        pytest.param(
+            {"ask": Calls(error=LLMError("high demand", status=503))},
+            "llm",
+            LLMError,
+            id="llm-api-down",
+        ),
+    ],
+)
+def test_infrastructure_failures_raise_rag_unavailable(kwargs, stage, cause):
+    kwargs.setdefault("ask", Calls(reply=ans(True, ["f05"])))
+
+    with pytest.raises(RagUnavailable) as info:
+        run(**kwargs)
+
+    assert info.value.stage == stage
+    assert isinstance(info.value.__cause__, cause)
+
+
+def test_db_failure_never_reaches_the_llm():
+    ask = Calls(reply=ans(True, ["f05"]))
+
+    with pytest.raises(RagUnavailable):
+        run(ask, search=raising(psycopg.OperationalError("down")))
+
+    assert ask.prompts == []
+
+
+def test_bad_rows_are_skipped():
+    def search(vec, k, category):
+        good = hits("f05")(vec, k, category)
+        return [PgHit("f24", 0, "no newline here", "pay", 0.6), *good]
+
+    ask = Calls(reply=ans(True, ["f05"]))
+
+    result = run(ask, search=search)
+
+    assert result.outcome == "answered"
+    assert [s.faq_id for s in result.sources] == ["f05"]
+    assert '<source id="f24">' not in ask.prompts[0][0]
+
+
+def test_only_bad_rows_means_no_sources():
+    def search(vec, k, category):
+        return [PgHit("f24", 0, "no newline here", "pay", 0.6)]
+
+    assert run(Calls(), search=search).outcome == "fallback:no_sources"
 
 
 def test_answer_logs_retrieved_ids_and_scores(caplog):

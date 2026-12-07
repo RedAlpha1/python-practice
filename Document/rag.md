@@ -76,3 +76,33 @@
    correctly.
 4. **3 questions prove the pipeline runs end to end, not that it's correct.**
    Task 3's eval over all the queries will say how often it's right.
+
+## Review fix: content failures vs outages
+
+Before the fix, only the LLM call and the citation check were inside the
+`try`. An embedding error (a new question during a Gemini outage), a
+database error, or a bad row went straight to the caller. A repeated
+question hit the embed cache and got a polite fallback. The same outage gave
+two different behaviours, decided by the cache.
+
+The contract now (option b from the review):
+
+| failure | what the caller gets |
+|---|---|
+| nothing retrieved | `RagResult(FALLBACK, "fallback:no_sources")`, no LLM call |
+| unparseable / cut-off JSON | `RagResult(FALLBACK, "fallback:bad_output")` |
+| citation check fails | `RagResult(FALLBACK, "fallback:citations")` |
+| embedding API fails | `RagUnavailable(stage="embed")` |
+| database fails | `RagUnavailable(stage="search")`, no LLM call |
+| LLM API fails (after retries) | `RagUnavailable(stage="llm")` |
+| a row with no question/answer split | skipped and logged; the others still answer |
+
+`RagUnavailable` becomes a 503 in the API layer (Task 5): "retry later", not
+"I don't know". `RagResult.outcome` and `.sources` give Task 3 the outcome
+and the retrieval for each query without reading logs.
+
+`RagAnswer` and `Source` are frozen, and `citations` is a tuple: `FALLBACK`
+is one shared instance, so nothing may change it in place.
+
+Checked for real: with `DATABASE_URL` pointing at a closed port, `ask_rag.py`
+prints `unavailable (search)` and makes no LLM call.

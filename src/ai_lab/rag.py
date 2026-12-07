@@ -3,15 +3,23 @@
 Everything above answer() is pure: no database, no LLM. answer() wires it up:
 embed -> search_pg -> Source -> build_rag_prompt -> ask_structured ->
 check_citations -> with_support_line.
+
+Two kinds of failure, kept apart:
+- content ("I can't answer this"): no sources, bad JSON, bad citations. The
+  caller gets FALLBACK and an outcome saying which.
+- infrastructure ("the service is broken"): embedding API, database or LLM API
+  down. answer() raises RagUnavailable; the API layer turns it into a 503 the
+  app can retry. An outage must not look like "I don't know".
 """
 
 import logging
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+import psycopg
+from pydantic import BaseModel, ConfigDict, Field
 
 from ai_lab.db import connect
 from ai_lab.llm import (
@@ -28,6 +36,8 @@ logger = logging.getLogger(__name__)
 
 
 class Source(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     faq_id: str
     question: str
     answer: str
@@ -50,6 +60,10 @@ class Source(BaseModel):
 
 
 class RagAnswer(BaseModel):
+    # Frozen, and citations a tuple: FALLBACK is one shared instance, so nothing
+    # may change it in place. Changes go through model_copy.
+    model_config = ConfigDict(frozen=True)
+
     # The descriptions go to Gemini inside the response schema, next to each
     # field as it is filled in: a second reminder of the rules, at the right spot.
     answerable: bool = Field(
@@ -65,7 +79,7 @@ class RagAnswer(BaseModel):
             "saying the FAQ doesn't cover this, with no contact details"
         )
     )
-    citations: list[str] = Field(
+    citations: tuple[str, ...] = Field(
         description=(
             'ids of the <source> tags the answer is based on, e.g. ["f05"]; '
             "empty if answerable is false"
@@ -90,7 +104,7 @@ SUPPORT_LINE = (
 FALLBACK = RagAnswer(
     answerable=False,
     answer=f"Sorry, iska sahi jawab abhi mere paas nahi hai. {SUPPORT_LINE}",
-    citations=[],
+    citations=(),
 )
 
 
@@ -177,7 +191,7 @@ def check_citations(result: RagAnswer, retrieved_ids: Sequence[str]) -> RagAnswe
     - Duplicate citations are collapsed, first occurrence kept.
     """
     if not result.answerable:
-        return result.model_copy(update={"citations": []})
+        return result.model_copy(update={"citations": ()})
 
     if not result.answer.strip():
         raise CitationError("answerable=true with an empty answer")
@@ -187,8 +201,9 @@ def check_citations(result: RagAnswer, retrieved_ids: Sequence[str]) -> RagAnswe
     fake = [c for c in result.citations if c not in allowed]
     if fake:
         raise CitationError(f"cited ids that were not retrieved: {fake}")
+    # model_copy(update=) skips validation, so pass the tuple type ourselves.
     return result.model_copy(
-        update={"citations": list(dict.fromkeys(result.citations))}
+        update={"citations": tuple(dict.fromkeys(result.citations))}
     )
 
 
@@ -209,10 +224,57 @@ EmbedFn = Callable[..., list[list[float]]]
 SearchFn = Callable[[list[float], int, str | None], list[PgHit]]
 AskFn = Callable[..., tuple[RagAnswer, Any]]
 
+Outcome = Literal[
+    "answered",
+    "refused",  # the model said the sources don't answer it
+    "fallback:no_sources",
+    "fallback:bad_output",  # unparseable or cut-off JSON
+    "fallback:citations",  # answer not traceable to the sources
+]
+Stage = Literal["embed", "search", "llm"]
+
+
+@dataclass(frozen=True)
+class RagResult:
+    answer: RagAnswer  # what to show the user
+    outcome: Outcome  # what happened: for evals (Task 3) and status codes (Task 5)
+    sources: tuple[Source, ...]  # what retrieval returned, with scores
+
+
+class RagUnavailable(Exception):
+    """A dependency failed, not the content: retry later (HTTP 503).
+
+    `stage` says which one; the original error is kept as __cause__.
+    """
+
+    def __init__(self, stage: Stage, error: Exception):
+        super().__init__(f"{stage} failed: {error}")
+        self.stage: Stage = stage
+
 
 def _search_db(vec: list[float], k: int, category: str | None) -> list[PgHit]:
     with connect() as conn:
         return search_pg(conn, vec, k=k, category=category)
+
+
+def _sources(hits: list[PgHit]) -> tuple[Source, ...]:
+    """Bad rows are skipped and logged: one corrupt FAQ shouldn't take down
+    every answer. If all are bad, the result is "no sources"."""
+    out = []
+    for h in hits:
+        try:
+            out.append(Source.from_hit(h))
+        except ValueError as e:
+            logger.error("rag skipped a bad row: %s", e)
+    return tuple(out)
+
+
+def _done(
+    answer: RagAnswer, outcome: Outcome, sources: tuple[Source, ...]
+) -> RagResult:
+    log = logger.info if outcome in ("answered", "refused") else logger.warning
+    log("rag outcome=%s citations=%s", outcome, list(answer.citations))
+    return RagResult(answer, outcome, sources)
 
 
 def answer(
@@ -223,14 +285,16 @@ def answer(
     embed_fn: EmbedFn = embed,
     search_fn: SearchFn = _search_db,
     ask_fn: AskFn = ask_structured,
-) -> RagAnswer:
-    """Answer from the FAQ, with citations. Always returns something to show.
+) -> RagResult:
+    """Answer from the FAQ, with citations.
 
-    - Zero sources: FALLBACK, no LLM call (nothing to answer from).
-    - Unparseable output, untraceable citations, or an API error (quota,
-      network): FALLBACK. The user needs a reply either way; the log line says
-      which failure it was.
-    - A refusal gets SUPPORT_LINE appended.
+    Returns a RagResult for every content outcome:
+    - answered / refused: the model's checked answer (refusals get SUPPORT_LINE).
+    - fallback:no_sources: nothing retrieved, so FALLBACK and no LLM call.
+    - fallback:bad_output / fallback:citations: FALLBACK.
+
+    Raises RagUnavailable(stage) when the embedding API, the database or the
+    LLM API fails (after the client's own retries).
 
     Every call logs the retrieved ids and scores. They also go into the usage
     record of the Gemini call (call_context), so a bad answer can be traced to
@@ -238,33 +302,41 @@ def answer(
 
     embed_fn / search_fn / ask_fn are swappable for tests.
     """
-    [vec] = embed_fn([question], kind="query")
-    sources = [Source.from_hit(h) for h in search_fn(vec, k, category)]
+    try:
+        [vec] = embed_fn([question], kind="query")
+    except LLMError as e:
+        logger.warning("rag unavailable stage=embed status=%s: %s", e.status, e)
+        raise RagUnavailable("embed", e) from e
+    try:
+        hits = search_fn(vec, k, category)
+    except psycopg.Error as e:
+        logger.warning("rag unavailable stage=search: %s", e)
+        raise RagUnavailable("search", e) from e
+
+    sources = _sources(hits)
     ids = [s.faq_id for s in sources]
     scores = [round(s.score, 4) for s in sources]
     logger.info("rag retrieved ids=%s scores=%s category=%s", ids, scores, category)
 
     if not sources:
-        logger.info("rag outcome=fallback reason=no_sources")
-        return FALLBACK
+        return _done(FALLBACK, "fallback:no_sources", sources)
 
     p = build_rag_prompt(question, sources)
     try:
         with call_context(feature="rag", retrieved=ids, scores=scores):
             result, _ = ask_fn(p.prompt, RagAnswer, system=p.system)
-        checked = check_citations(result, ids)
     except StructuredOutputError as e:
-        logger.warning("rag outcome=fallback reason=bad_output: %s", e)
-        return FALLBACK
-    except CitationError as e:
-        logger.warning("rag outcome=fallback reason=citations: %s", e)
-        return FALLBACK
+        logger.warning("rag bad output: %s", e)
+        return _done(FALLBACK, "fallback:bad_output", sources)
     except LLMError as e:
-        logger.warning(
-            "rag outcome=fallback reason=api_error status=%s: %s", e.status, e
-        )
-        return FALLBACK
+        logger.warning("rag unavailable stage=llm status=%s: %s", e.status, e)
+        raise RagUnavailable("llm", e) from e
 
-    outcome = "answered" if checked.answerable else "refused"
-    logger.info("rag outcome=%s citations=%s", outcome, checked.citations)
-    return with_support_line(checked)
+    try:
+        checked = check_citations(result, ids)
+    except CitationError as e:
+        logger.warning("rag citations rejected: %s", e)
+        return _done(FALLBACK, "fallback:citations", sources)
+
+    outcome: Outcome = "answered" if checked.answerable else "refused"
+    return _done(with_support_line(checked), outcome, sources)
