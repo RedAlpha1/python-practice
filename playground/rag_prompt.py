@@ -20,4 +20,8 @@ with connect() as conn:
 for s in sources:
     print(f"# retrieved {s.faq_id}  score {s.score:.3f}  (not in the prompt)")
 print()
-print(build_rag_prompt(question, sources))
+p = build_rag_prompt(question, sources)
+print("===== system =====")
+print(p.system)
+print("\n===== prompt =====")
+print(p.prompt)
