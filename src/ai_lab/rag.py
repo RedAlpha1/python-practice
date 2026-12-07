@@ -1,21 +1,30 @@
 """Answer questions from the FAQ: retrieved sources in, cited answer out.
 
-Steps 1-4 (this file so far) are pure: no database, no LLM. answer() comes next
-and wires embed -> search_pg -> build_rag_prompt -> ask_structured ->
+Everything above answer() is pure: no database, no LLM. answer() wires it up:
+embed -> search_pg -> Source -> build_rag_prompt -> ask_structured ->
 check_citations -> with_support_line.
-
-For answer(): with zero sources, return FALLBACK without calling the LLM.
-There is nothing to answer from, so the call can only cost money or invent.
 """
 
+import logging
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 from pydantic import BaseModel, Field
 
-from ai_lab.pg_search import PgHit
+from ai_lab.db import connect
+from ai_lab.llm import (
+    LLMError,
+    StructuredOutputError,
+    ask_structured,
+    call_context,
+    embed,
+)
+from ai_lab.pg_search import PgHit, search_pg
 from ai_lab.safety import escape_tags
+
+logger = logging.getLogger(__name__)
 
 
 class Source(BaseModel):
@@ -192,3 +201,70 @@ def with_support_line(result: RagAnswer) -> RagAnswer:
         return result
     answer = f"{result.answer.strip()} {SUPPORT_LINE}".strip()
     return result.model_copy(update={"answer": answer})
+
+
+# --- answer() ------------------------------------------------------------------------
+
+EmbedFn = Callable[..., list[list[float]]]
+SearchFn = Callable[[list[float], int, str | None], list[PgHit]]
+AskFn = Callable[..., tuple[RagAnswer, Any]]
+
+
+def _search_db(vec: list[float], k: int, category: str | None) -> list[PgHit]:
+    with connect() as conn:
+        return search_pg(conn, vec, k=k, category=category)
+
+
+def answer(
+    question: str,
+    k: int = 3,
+    category: str | None = None,
+    *,
+    embed_fn: EmbedFn = embed,
+    search_fn: SearchFn = _search_db,
+    ask_fn: AskFn = ask_structured,
+) -> RagAnswer:
+    """Answer from the FAQ, with citations. Always returns something to show.
+
+    - Zero sources: FALLBACK, no LLM call (nothing to answer from).
+    - Unparseable output, untraceable citations, or an API error (quota,
+      network): FALLBACK. The user needs a reply either way; the log line says
+      which failure it was.
+    - A refusal gets SUPPORT_LINE appended.
+
+    Every call logs the retrieved ids and scores. They also go into the usage
+    record of the Gemini call (call_context), so a bad answer can be traced to
+    retrieval (wrong sources) or to the prompt (right sources, wrong answer).
+
+    embed_fn / search_fn / ask_fn are swappable for tests.
+    """
+    [vec] = embed_fn([question], kind="query")
+    sources = [Source.from_hit(h) for h in search_fn(vec, k, category)]
+    ids = [s.faq_id for s in sources]
+    scores = [round(s.score, 4) for s in sources]
+    logger.info("rag retrieved ids=%s scores=%s category=%s", ids, scores, category)
+
+    if not sources:
+        logger.info("rag outcome=fallback reason=no_sources")
+        return FALLBACK
+
+    p = build_rag_prompt(question, sources)
+    try:
+        with call_context(feature="rag", retrieved=ids, scores=scores):
+            result, _ = ask_fn(p.prompt, RagAnswer, system=p.system)
+        checked = check_citations(result, ids)
+    except StructuredOutputError as e:
+        logger.warning("rag outcome=fallback reason=bad_output: %s", e)
+        return FALLBACK
+    except CitationError as e:
+        logger.warning("rag outcome=fallback reason=citations: %s", e)
+        return FALLBACK
+    except LLMError as e:
+        logger.warning(
+            "rag outcome=fallback reason=api_error status=%s: %s", e.status, e
+        )
+        return FALLBACK
+
+    outcome = "answered" if checked.answerable else "refused"
+    logger.info("rag outcome=%s citations=%s", outcome, checked.citations)
+    return with_support_line(checked)

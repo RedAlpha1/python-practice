@@ -5,6 +5,7 @@ import re
 import pytest
 
 from ai_lab.faq import load_faqs
+from ai_lab.llm import LLMError, StructuredOutputError
 from ai_lab.pg_search import PgHit
 from ai_lab.rag import (
     FALLBACK,
@@ -14,6 +15,7 @@ from ai_lab.rag import (
     CitationError,
     RagAnswer,
     Source,
+    answer,
     build_rag_prompt,
     check_citations,
     with_support_line,
@@ -68,7 +70,7 @@ def test_rules_go_in_the_system_instruction_not_the_prompt():
     assert p.system == RULES
     assert RULES.splitlines()[0] not in p.prompt
     # The system part has no user or source data in it.
-    assert "<source id=\"f05\">" not in p.system
+    assert '<source id="f05">' not in p.system
     assert "salary kab aayegi?" not in p.system
 
 
@@ -280,3 +282,99 @@ def test_with_support_line_adds_it_once():
 
 def test_fallback_has_the_support_line():
     assert SUPPORT_LINE in FALLBACK.answer
+
+
+# --- answer() with fakes: no API, no database -------------------------------------------
+
+
+class Calls:
+    """A fake ask_structured that records each call and returns a canned reply."""
+
+    def __init__(self, reply: RagAnswer | None = None, error: Exception | None = None):
+        self.reply = reply
+        self.error = error
+        self.prompts: list[tuple[str, str | None]] = []
+
+    def __call__(self, prompt, schema, system=None) -> tuple[RagAnswer, None]:
+        assert schema is RagAnswer
+        self.prompts.append((prompt, system))
+        if self.error:
+            raise self.error
+        assert self.reply is not None
+        return self.reply, None
+
+
+def fake_embed(texts, kind):
+    assert kind == "query"
+    return [[0.0] * 3 for _ in texts]
+
+
+def hits(*ids: str):
+    by_id = {s.faq_id: s for s in SOURCES}
+
+    def search(vec, k, category):
+        return [
+            PgHit(
+                i, 0, f"{by_id[i].question}\n{by_id[i].answer}", "pay", by_id[i].score
+            )
+            for i in ids
+        ]
+
+    return search
+
+
+def run(ask: Calls, search=None) -> RagAnswer:
+    return answer(
+        "salary kab aayegi?",
+        embed_fn=fake_embed,
+        search_fn=search or hits("f05", "f24"),
+        ask_fn=ask,
+    )
+
+
+def test_answer_happy_path_sends_rules_as_system():
+    ask = Calls(reply=ans(True, ["f05"]))
+
+    assert run(ask) == ans(True, ["f05"])
+    [(prompt, system)] = ask.prompts
+    assert system == RULES
+    assert '<source id="f05">' in prompt and '<source id="f24">' in prompt
+
+
+def test_answer_refusal_gets_support_line():
+    ask = Calls(reply=ans(False, ["f05"], answer="FAQ mein nahi hai."))
+
+    result = run(ask)
+
+    assert result == ans(False, [], answer=f"FAQ mein nahi hai. {SUPPORT_LINE}")
+
+
+def test_answer_with_no_sources_skips_the_llm():
+    ask = Calls(reply=ans(True, ["f05"]))
+
+    assert run(ask, search=hits()) == FALLBACK
+    assert ask.prompts == []
+
+
+@pytest.mark.parametrize(
+    "ask",
+    [
+        pytest.param(Calls(reply=ans(True, ["f99"])), id="fake-citation"),
+        pytest.param(Calls(reply=ans(True, [])), id="no-citation"),
+        pytest.param(
+            Calls(error=StructuredOutputError("bad json", raw="{oops")), id="bad-output"
+        ),
+        pytest.param(Calls(error=LLMError("quota", status=429)), id="api-error"),
+    ],
+)
+def test_answer_failures_end_in_fallback(ask):
+    assert run(ask) == FALLBACK
+
+
+def test_answer_logs_retrieved_ids_and_scores(caplog):
+    caplog.set_level("INFO", logger="ai_lab.rag")
+
+    run(Calls(reply=ans(True, ["f05"])))
+
+    assert "ids=['f05', 'f24'] scores=[0.71, 0.62]" in caplog.text
+    assert "outcome=answered" in caplog.text
