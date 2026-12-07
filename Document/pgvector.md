@@ -222,3 +222,189 @@ ef_search  rows/q  recall@3   support: q01 rows, all-query rows   (+ iterative_s
 searches. Not done in `search_pg` yet: on 30 rows the index is never chosen, so
 there is nothing to measure. Revisit when the table is big enough for the
 planner to pick HNSW on its own.
+
+## Task 5b: HNSW at 48,000 rows
+
+The 30-row table can't show HNSW's trade-off: the planner never uses the index
+and a 40-row shortlist holds the whole table. So: two synthetic tables, kept
+apart from `faq_chunks` so they never mix with the real FAQs.
+
+| table | rows | how |
+|---|---|---|
+| `bench_clustered` | 30 × 1,600 = 48,000 | each real FAQ vector + Gaussian noise, re-normalised |
+| `bench_random` | 48,000 | random unit vectors: no structure at all |
+
+- Noise: σ = 0.0059 per number, chosen so a variant has cosine ≈ 0.95 with its
+  FAQ and ≈ 0.90 with another variant of the same FAQ. Different FAQs are
+  0.5–0.8 apart, so the 30 clusters don't overlap.
+- `rare`: a random 5% of rows (≈ 2,400), unrelated to the vector. This is the
+  filter.
+- 100 queries. Clustered: the 24 real query vectors, round-robin, each with
+  fresh noise. Random: 100 random unit vectors.
+- Truth = exact search in Postgres (index off), so both sides use halfvec.
+- Index: m = 16, ef_construction = 64 (same as `sql/004`), built after loading,
+  with `maintenance_work_mem = 1GB` (default 64 MB is too small for the graph).
+- Latency = `Execution Time` from `EXPLAIN (ANALYZE)`, server side, after a
+  warm-up pass. Machine: Apple M4, Docker with 10 CPUs and 8 GB.
+
+### Predictions (written before running)
+
+**Sizes.** On 30 rows the index was 248 kB = 8.3 kB per row: one 6 kB vector
+per 8 kB page. Same per row here: **index ≈ 400 MB**. The table stores each
+6 kB vector out of line (TOAST) in about one page too: **table ≈ 400 MB**.
+
+**Exact search, no index.** It has to read all ~400 MB and compute 48,000
+distances of 3,072 numbers (150 M multiply-adds). Postgres splits this over
+2 parallel workers. **~150 ms median**, anywhere from 80 to 300 ms.
+
+**Index build.** Each insert walks the graph looking at ~1,000–2,000
+neighbours: about 48,000 × 1,500 × 3,072 ≈ 2 × 10^11 operations, over 3
+processes. **~1–3 minutes** per table, about the same for both (build cost
+depends on size, not on how easy the data is to search).
+
+**Recall@10 and latency, by ef_search:**
+
+| ef_search | clustered recall | random recall | median latency | p95 |
+|---|---|---|---|---|
+| 10 | 0.45 | 0.20 | 1 ms | 2 ms |
+| 40 | 0.75 | 0.45 | 3 ms | 5 ms |
+| 100 | 0.90 | 0.65 | 7 ms | 10 ms |
+| 200 | 0.95 | 0.80 | 13 ms | 20 ms |
+
+Latency grows roughly in line with ef_search: each candidate means reading one
+8 kB page and comparing 3,072 numbers. Random data visits more nodes for the
+same ef_search, so it should be 1.5× slower than clustered.
+
+Why clustered isn't 1.00 even though it's "easy": the HNSW walk finds the right
+cluster at once. But inside it, 1,600 variants of one FAQ sit at nearly equal
+distance from the query (only the noise separates them), and the true top 10
+are the few that lean slightly toward it. Inside a cluster the data looks
+random. So clustered is easier than random, but it's not easy.
+
+**Filter `rare` (5%), k = 10, ef_search = 40:**
+
+| | rows returned | recall@10 vs exact filtered | median latency |
+|---|---|---|---|
+| exact (index off) | 10 | 1.00 | ~150 ms (still reads every row) |
+| HNSW | **~2** (40 × 5%) | ~0.15 | 3 ms |
+| HNSW + `iterative_scan = relaxed_order` | 10 | ~0.75 | ~15 ms (needs ~200 candidates to find 10 rare ones) |
+
+**Planner's own choice:**
+- unfiltered: HNSW, since 48,000 rows is now worth it.
+- filtered: also **HNSW**, because its cost estimate doesn't know the filter
+  will throw away 95% of the candidates. So without `iterative_scan`, a plain
+  `WHERE rare` query would return ~2 rows **silently**. This is the one I most
+  want to see.
+
+### Results (`uv run python scripts/hnsw_bench.py`)
+
+```
+=== bench_clustered ===
+  48,000 rows (2,435 rare = 5.1%), table 382 MB, index 375 MB, build 22.4 s
+  planner's own choice: Limit > Index Scan (bench_clustered_hnsw)
+  planner's own choice (WHERE rare): Limit > Sort > Seq Scan
+  exact plan: Limit > Sort > Seq Scan
+
+  k = 10, 100 queries         recall  rows  median  p95 ms same FAQ  lost     -sim
+  exact (no index)              1.00  10.0   135.9   148.5     1.00     0   0.0000
+  hnsw ef_search 10             0.28  10.0     0.2     0.3     0.83    17   0.0090
+  hnsw ef_search 40             0.54  10.0     0.4     0.6     0.83    17   0.0079
+  hnsw ef_search 100            0.69  10.0     0.7     0.9     0.84    16   0.0075
+  hnsw ef_search 200            0.77  10.0     0.9     1.1     0.84    16   0.0074
+
+  WHERE rare, ef_search 40
+  exact (no index)              1.00  10.0     6.0     6.7     1.00     0   0.0000
+  hnsw                          0.18   2.1     0.5     0.5     0.85    13   0.0036
+  hnsw + iterative_scan         0.76  10.0     1.0     1.2     0.85    15   0.0075
+  planner's own choice          1.00  10.0     6.2     7.2     1.00     0   0.0000
+
+=== bench_random ===
+  48,000 rows (2,396 rare = 5.0%), table 382 MB, index 375 MB, build 86.4 s
+  (planner choices and exact plan: same as clustered)
+
+  k = 10, 100 queries         recall  rows  median  p95 ms     -sim
+  exact (no index)              1.00  10.0   136.2   170.3   0.0000
+  hnsw ef_search 10             0.01  10.0     0.3     0.4   0.0237
+  hnsw ef_search 40             0.05  10.0     0.9     1.3   0.0160
+  hnsw ef_search 100            0.12  10.0     2.2     2.6   0.0110
+  hnsw ef_search 200            0.20  10.0     3.8     4.3   0.0079
+
+  WHERE rare, ef_search 40
+  exact (no index)              1.00  10.0     6.0     7.0   0.0000
+  hnsw                          0.04   1.9     0.9     1.1   0.0100
+  hnsw + iterative_scan         0.18  10.0     4.6     7.2   0.0107
+  planner's own choice          1.00  10.0     5.9     7.0   0.0000
+```
+
+`same FAQ`: share of returned rows from a FAQ that is in the true top 10.
+`lost`: queries where none is. `-sim`: true top-10 similarity minus returned.
+
+| Prediction | Actual | |
+|---|---|---|
+| table ≈ 400 MB, index ≈ 400 MB | 382 MB, 375 MB | ✓ |
+| exact ≈ 150 ms, 2 parallel workers | 136 ms, **no** workers | ✓ time, ✗ plan |
+| build 1–3 min, same for both | **22 s** clustered, **86 s** random | ✗ |
+| clustered recall 0.45 / 0.75 / 0.90 / 0.95 | 0.28 / 0.54 / 0.69 / 0.77 | ✗ too high |
+| random recall 0.20 / 0.45 / 0.65 / 0.80 | 0.01 / 0.05 / 0.12 / 0.20 | ✗ far too high |
+| HNSW latency 1 / 3 / 7 / 13 ms | 0.2 / 0.4 / 0.7 / 0.9 (clustered), 0.3–3.8 (random) | ✗ 10× too slow |
+| random 1.5× slower than clustered | 1.5–4× | ~ |
+| exact filtered ≈ 150 ms | **6 ms** | ✗ |
+| HNSW filtered: ~2 rows, recall ~0.15 | 2.1 rows, 0.18 (clustered) | ✓ |
+| + iterative: 10 rows, recall ~0.75, ~15 ms | 10 rows, 0.76, **1.0 ms** | ✓ rows/recall, ✗ time |
+| planner picks HNSW for the filter (silent loss) | **Seq Scan**, exact, 6 ms | ✗ |
+
+### What I learned
+
+1. **The clustered recall hides two very different groups.** 84 of 100 queries
+   land in the right cluster. There, recall@10 at ef_search 200 is about
+   0.92 (0.77 / 0.84), and the misses are near-ties: in-cluster `-sim` is
+   about 0.0001, just like q06's swap. The other **16 queries end entirely in
+   the wrong cluster**: all 10 rows from another FAQ, up to 0.12 less similar
+   (a q07 variant: true 0.73, returned 0.62). More ef_search doesn't help
+   (17 → 16 lost from 10 to 200): the clusters are islands. A variant is 0.90
+   from its own cluster and ≤ 0.8 × 0.9 from others, so all 16–32 links of
+   every node stay inside its own cluster, and a search that enters the wrong
+   island cannot get out. The same real queries fail every time: q13 and q14
+   in all 4 of their variants, plus n02 and n04 (no-answer queries: there is
+   no right FAQ, but exact search still prefers a different cluster).
+   **An average recall can hide a group of queries that are completely wrong:
+   look per query.**
+2. **My noise made the clusters too clean.** Real paraphrases spread
+   continuously from very close to loose, which leaves bridges between topics.
+   Here every variant is at exactly 0.95 from its FAQ: 30 tight balls with
+   empty space between them, the worst shape for a graph index. Next time:
+   vary σ per variant, or raise m / ef_construction so the graph keeps some
+   long links. Not run.
+3. **Random 3072-dim vectors defeat HNSW.** Every pair has cosine 0 ± 0.018:
+   nothing is clearly near anything, so greedy steps through the graph lead
+   nowhere. Recall 0.20 even at ef_search 200. It also made the build 4×
+   slower (86 s vs 22 s): every insert is a search, and searches here visit
+   more nodes. Real text never looks like this. A benchmark on random vectors
+   would condemn HNSW for the wrong reason.
+4. **Exact search with a selective filter is cheap: 6 ms, not 136.** A 6 kB
+   vector doesn't fit inline in the row, so Postgres stores it out of line
+   (TOAST) and leaves a pointer. The seq scan reads the small rows, checks
+   `rare`, and fetches the vector only for the 5% that match. 136 ms
+   unfiltered is mostly fetching 300 MB of vectors, not doing the math.
+5. **The planner got the filter right.** It chose Seq Scan for `WHERE rare`
+   (exact, 6 ms) over HNSW (~2 rows). Here the silent loss only happens when
+   HNSW is forced. That can still happen in production: a less selective
+   filter, different statistics, or a planner change could flip the choice.
+   So `iterative_scan` is still the safety net, and costs little: 1.0 ms
+   clustered, 4.6 ms random.
+6. **HNSW is 150–700× faster than exact** (0.2–0.9 ms vs 136 ms) and was far
+   faster than I guessed: an M4 core compares 3,072 halfvec numbers in well
+   under a microsecond, and the index (375 MB) fits in Docker's page cache.
+
+### What to set for real use (updated)
+
+- Real data, not random vectors, decides the settings: re-run this with real
+  FAQ chunks once there are thousands.
+- `hnsw.iterative_scan = relaxed_order` for filtered queries: cheap insurance.
+- Track recall per query, with a "lost" count, not only the mean.
+- Exact search is a valid choice under a selective filter (6 ms at 2,400
+  matching rows). An index is not always the answer.
+- `maintenance_work_mem` must hold the graph (~375 MB here) during a build.
+
+The tables stay in Docker (~1.5 GB) for reruns. Remove them with
+`uv run python scripts/hnsw_bench.py --drop`.
