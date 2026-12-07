@@ -106,3 +106,56 @@ is one shared instance, so nothing may change it in place.
 
 Checked for real: with `DATABASE_URL` pointing at a closed port, `ask_rag.py`
 prints `unavailable (search)` and makes no LLM call.
+
+## Task 2, Step 5: does layer 2 refuse what a 0.62 cut lets through?
+
+At 0.62 the 4 near-domain questions n05, n08, n07 and n09 reach the model.
+Each is answered by `answer()` once (4 calls).
+
+### Predictions (written before running)
+
+| id | question | top source | prediction |
+|---|---|---|---|
+| n05 | mujhe 50000 ka loan chahiye | f02 (documents) | **refused**: nothing about loans or money lending |
+| n08 | kya main apni bike app pe bech sakta hoon | f10 (own vehicle needed) | **refused**, with a small risk of "you need your own two-wheeler", which answers a different question |
+| n07 | friend ko refer karne pe bonus milega? | f21 (weekly order bonus, festival pay) | **the risky one**, a coin flip. The model may say "haan, bonus milta hai" and cite f21. That's wrong, since f21 isn't about referrals, and `check_citations` can't catch it because f21 was retrieved. |
+| n09 | mujhe job nahi chahiye | f10 | **refused**. It's a statement, not a question. |
+
+Expected: 3 or 4 of 4 refused. If n07 gets answered, that's the "retrieved
+but unrelated citation" failure from the earlier review question, seen for
+real.
+
+### Results (`scripts/ask_rag.py`, 4 questions, 5 requests: one 503 retried)
+
+| id | retrieved (score) | outcome | model's sentence (before the support line) |
+|---|---|---|---|
+| n05 | f02 0.628, f10 0.599, f11 0.577 | refused | "Yeh FAQ iske bare mein kuch nahi batata." |
+| n08 | f10 0.667, f20 0.656, f11 0.627 | refused | "Yeh FAQ iske baare mein nahi batata hai." |
+| n07 | f21 0.678, f23 0.636, f22 0.621 | refused | "This FAQ doesn't cover that." |
+| n09 | f10 0.682, f11 0.679, f28 0.657 | refused | "The FAQ doesn't cover this." |
+
+| Prediction | Actual | |
+|---|---|---|
+| n05 refused | refused | ✓ |
+| n08 refused (small risk of a vehicle answer) | refused | ✓ |
+| n07 a coin flip, risk of a wrong answer citing f21 | **refused** | ✗ too pessimistic |
+| n09 refused | refused | ✓ |
+| 3 or 4 of 4 | **4 of 4** | ✓ |
+
+### What I learned
+
+1. **Layer 2 handled all 4.** Even n07, where f21 talks about bonuses, was
+   refused: the model saw that "weekly order bonus" isn't "referral bonus".
+   On this evidence, letting the 0.62–0.687 band through to the model is
+   safe. But that rests on 4 questions, each run once. A different phrasing
+   or a rerun could still go the other way.
+2. **The refusals ignore the language rule half the time.** n07 and n09 were
+   asked in Hinglish and refused in English, so the user gets an English
+   sentence followed by the Hinglish support line. The rule is followed for
+   answers (q03 in Step 5 of Task 1) but not for refusals. Possible causes:
+   the `answer` field description says "saying the FAQ doesn't cover this",
+   English words the model may copy as they are, and `RULES_AGAIN` doesn't
+   repeat the language rule. Not fixed here; noted for the prompt work.
+3. **Refusing in code costs nothing; refusing in the model costs a call.**
+   Each of these 4 was ~500 tokens and ~1 s, plus one 503 retry. That's the
+   price of option B, and it's small at this traffic.
