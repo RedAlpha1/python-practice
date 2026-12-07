@@ -13,6 +13,7 @@ from ai_lab.rag import (
     FALLBACK,
     RULES,
     RULES_AGAIN,
+    SCORE_THRESHOLD,
     SUPPORT_LINE,
     CitationError,
     RagAnswer,
@@ -486,3 +487,55 @@ def test_language_rule_covers_refusals_everywhere_the_model_reads():
     assert "Refusals too" in RULES
     assert "refusals too" in RULES_AGAIN
     assert "same language as the question" in desc
+
+
+# --- the score threshold (Task 2) ---------------------------------------------------------
+
+
+def one_hit(score: float, faq_id: str = "f05"):
+    def search(vec, k, category):
+        return [PgHit(faq_id, 0, "When is salary paid?\nOn the 7th.", "pay", score)]
+
+    return search
+
+
+def test_just_below_threshold_refuses_without_the_llm():
+    never = Calls(error=AssertionError("LLM must not be called"))
+
+    result = run(never, search=one_hit(SCORE_THRESHOLD - 0.0001))
+
+    assert (result.answer, result.outcome) == (FALLBACK, "refused:low_score")
+    assert never.prompts == []
+
+
+def test_exactly_at_threshold_reaches_the_llm():
+    ask = Calls(reply=ans(True, ["f05"]))
+
+    result = run(ask, search=one_hit(SCORE_THRESHOLD))
+
+    assert result.outcome == "answered"
+    assert len(ask.prompts) == 1
+
+
+def test_threshold_uses_the_best_score_not_the_first_row():
+    def search(vec, k, category):
+        low = one_hit(0.50, "f24")(vec, k, category)
+        high = one_hit(0.71)(vec, k, category)
+        return [*low, *high]  # out of order on purpose
+
+    assert run(Calls(reply=ans(True, ["f05"])), search=search).outcome == "answered"
+
+
+def test_low_score_refusal_has_the_support_line_once():
+    result = run(Calls(error=AssertionError("no LLM")), search=one_hit(0.40))
+
+    assert result.answer.answer.count(SUPPORT_LINE) == 1
+
+
+def test_low_score_refusal_logs_the_top_score(caplog):
+    caplog.set_level("INFO", logger="ai_lab.rag")
+
+    run(Calls(error=AssertionError("no LLM")), search=one_hit(0.5432))
+
+    assert "top=0.5432" in caplog.text
+    assert "outcome=refused:low_score" in caplog.text

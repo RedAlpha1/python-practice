@@ -34,6 +34,13 @@ from ai_lab.safety import escape_tags
 
 logger = logging.getLogger(__name__)
 
+# Below this top score, nothing retrieved is close enough to answer from, so
+# answer() refuses without calling the LLM. Option B: it blocks only clearly
+# off-topic questions and leaves the near-domain band (0.62-0.687) to the
+# model, which refused all of it in testing. Data and reasoning:
+# Document/rag.md, "Task 2".
+SCORE_THRESHOLD = 0.62
+
 
 class Source(BaseModel):
     model_config = ConfigDict(frozen=True)
@@ -232,6 +239,9 @@ Outcome = Literal[
     "fallback:no_sources",
     "fallback:bad_output",  # unparseable or cut-off JSON
     "fallback:citations",  # answer not traceable to the sources
+    # refused, not fallback: nothing failed. Code decided, on purpose, that the
+    # FAQ has nothing close enough. Same family as the model's own "refused".
+    "refused:low_score",  # top score < SCORE_THRESHOLD; no LLM call
 ]
 Stage = Literal["embed", "search", "llm"]
 
@@ -274,7 +284,8 @@ def _sources(hits: list[PgHit]) -> tuple[Source, ...]:
 def _done(
     answer: RagAnswer, outcome: Outcome, sources: tuple[Source, ...]
 ) -> RagResult:
-    log = logger.info if outcome in ("answered", "refused") else logger.warning
+    # Answers and refusals are normal; only fallbacks are worth a warning.
+    log = logger.info if outcome.startswith(("answered", "refused")) else logger.warning
     log("rag outcome=%s citations=%s", outcome, list(answer.citations))
     return RagResult(answer, outcome, sources)
 
@@ -322,6 +333,17 @@ def answer(
 
     if not sources:
         return _done(FALLBACK, "fallback:no_sources", sources)
+
+    # max(), not sources[0]: search_pg sorts best-first today, but an HNSW scan
+    # with iterative_scan = relaxed_order can return rows slightly out of order
+    # (Document/pgvector.md). max() costs nothing and doesn't depend on that.
+    top = max(s.score for s in sources)
+    # <, not <=: a score exactly at the cut goes to the LLM. Same rule as Phase 3
+    # and threshold_cost(), and in doubt option B lets the model decide.
+    if top < SCORE_THRESHOLD:
+        logger.info("rag low score top=%.4f threshold=%s", top, SCORE_THRESHOLD)
+        # FALLBACK already ends with SUPPORT_LINE: no with_support_line() needed.
+        return _done(FALLBACK, "refused:low_score", sources)
 
     p = build_rag_prompt(question, sources)
     try:

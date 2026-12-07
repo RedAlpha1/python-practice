@@ -107,12 +107,69 @@ is one shared instance, so nothing may change it in place.
 Checked for real: with `DATABASE_URL` pointing at a closed port, `ask_rag.py`
 prints `unavailable (search)` and makes no LLM call.
 
-## Task 2, Step 5: does layer 2 refuse what a 0.62 cut lets through?
+## Task 2: the retrieval threshold
+
+`search_pg` always returns k rows, even for "cricket score kya hai?". A cut on
+the top score is the only way retrieval can say "nothing relevant". With the
+model's own `answerable=false` behind it, the cut doesn't have to catch
+everything: the question is which job it does.
+
+### Scores (`uv run python scripts/threshold_report.py`, no API calls)
+
+Answerable top scores 0.668–0.815. Should-refuse 0.546–0.682: off-topic
+0.546–0.599, near-domain 0.614–0.682. Overlap band 0.668–0.682 (q01 between
+n07/n09 and n08). Postgres vs in-memory search: max difference 1.8e-5.
+
+### Cost per cut (refuse when top score < cut)
+
+| cut | answerable blocked (silent) | refuse let through to the LLM | LLM calls saved |
+|---|---|---|---|
+| 0.600 | 0 | 5: n06 n05 n08 n07 n09 | 4/24 |
+| **0.620** | **0** | **4: n05 n08 n07 n09** | **5/24** |
+| 0.650 | 0 | 3: n08 n07 n09 | 6/24 |
+| 0.670 | 1: q01 | 2: n07 n09 | 8/24 |
+| 0.687 | 1: q01 | 0 | 10/24 |
+| 0.700 | 2: q01 q15 | 0 | 11/24 |
+
+### Choice: 0.62, option B
+
+The cut removes only clearly off-topic questions: weather, cricket, cooking,
+phones and PF are refused for free. It blocks no answerable query, and
+lets n05, n08, n07 and n09 through, where the model has to refuse. I accept
+that because a blocked real question is silent: the model never sees it, so
+nothing can fix it. A near-domain question that gets through still has the
+model's refusal and the citation check behind it.
+
+**Why 0.62 rather than 0.65:** the model refused all four near-domain
+questions in the 0.62–0.687 band (Step 5 below). So letting one more
+through costs one extra call, and in return q01, the weakest real question,
+gets 0.048 of room instead of 0.018.
+
+**Limitation:** I chose 0.62 while looking at the same 24 queries I'm
+measuring it on, so "zero blocked" is a best case. New phrasings may score
+below q01. What protects real users is the margins, not the exact number.
+
+### In code (`ai_lab.rag`)
+
+- `SCORE_THRESHOLD = 0.62`. `answer()` checks it after `_sources`, before
+  the prompt is built.
+- Below the cut: `FALLBACK`, with outcome `refused:low_score`, and no LLM
+  call. The top score is logged.
+- `refused:` and not `fallback:`, because nothing failed: it's a deliberate
+  "the FAQ doesn't cover this", the same family as the model's `refused`.
+- `<`, not `<=`: a score exactly at the cut goes to the LLM. That's the same
+  rule as Phase 3, and in doubt, option B lets the model decide.
+- `max()`, not `sources[0]`: relaxed-order HNSW scans can return rows
+  slightly out of order.
+- Support line: `FALLBACK` already ends with `SUPPORT_LINE`, so the user gets
+  it once, without another `with_support_line()` call.
+
+### Step 5: does layer 2 refuse what a 0.62 cut lets through?
 
 At 0.62 the 4 near-domain questions n05, n08, n07 and n09 reach the model.
 Each is answered by `answer()` once (4 calls).
 
-### Predictions (written before running)
+#### Predictions (written before running)
 
 | id | question | top source | prediction |
 |---|---|---|---|
@@ -125,7 +182,7 @@ Expected: 3 or 4 of 4 refused. If n07 gets answered, that's the "retrieved
 but unrelated citation" failure from the earlier review question, seen for
 real.
 
-### Results (`scripts/ask_rag.py`, 4 questions, 5 requests: one 503 retried)
+#### Results (`scripts/ask_rag.py`, 4 questions, 5 requests: one 503 retried)
 
 | id | retrieved (score) | outcome | model's sentence (before the support line) |
 |---|---|---|---|
@@ -142,7 +199,7 @@ real.
 | n09 refused | refused | ✓ |
 | 3 or 4 of 4 | **4 of 4** | ✓ |
 
-### What I learned
+#### What I learned
 
 1. **Layer 2 handled all 4.** Even n07, where f21 talks about bonuses, was
    refused: the model saw that "weekly order bonus" isn't "referral bonus".
@@ -160,7 +217,7 @@ real.
    Each of these 4 was ~500 tokens and ~1 s, plus one 503 retry. That's the
    price of option B, and it's small at this traffic.
 
-### Fix: refusals in the user's language
+#### Fix: refusals in the user's language
 
 The language rule went into three places: the refusal rule in RULES ("in the
 user's language", "Refusals too"), a fourth line in RULES_AGAIN, and the
