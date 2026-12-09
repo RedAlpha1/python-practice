@@ -89,6 +89,11 @@ class Query(BaseModel):
     expected: str | None  # None: the FAQ has no answer, the bot should refuse
     lang: str
     note: str = ""
+    # Any one of these in an answered reply counts as correct (case-insensitive
+    # substring). Written from the FAQ answer, never from model output.
+    key_facts: list[str] = []
+    # Written after the RAG threshold was chosen: not used to tune anything.
+    heldout: bool = False
 
 
 def load_queries(path: Path = QUERIES_PATH) -> list[Query]:

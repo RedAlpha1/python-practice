@@ -233,3 +233,47 @@ bare mein nahi batata." n09: "Yeh FAQ iske baare mein nahi batata." ✓
 Caveat: one run each, before and after. Part of the earlier English could
 have been sampling randomness and not the prompt. The Task 3 eval reruns
 every refusal and will show whether this holds.
+
+## Task 3: RAG eval
+
+### Step 1: eval data
+
+**Same file, `data/evals/retrieval.jsonl`, not a new `rag.jsonl`.** The
+queries and their expected FAQ are the same rows; `key_facts` and `heldout`
+are just more labels on them. Two files would mean two copies of the same 24
+queries that could drift apart: fix a typo in one, and the other eval
+silently grades something else. `Query` got two optional fields, so older
+scripts keep working.
+
+**`key_facts`**: a list per answerable query, and any one of them in the
+reply counts as correct (case-insensitive substring).
+- Written from the expected FAQ's answer text, never from what the model said
+  in earlier runs. Otherwise the model would be graded against itself.
+  `test_key_facts_come_from_the_faq_answer` checks every fact appears in the
+  FAQ answer, except for listed spelling variants.
+- The variants cover how a Hinglish or Devanagari reply may write the same
+  fact: "7 tareekh" for "7th", "15000" for "15,000", "2 लाख" for "2 lakh",
+  "dhokha" for "fraud".
+- For how-to FAQs, the fact is the one detail that proves the source was
+  used: "My Applications", "Delete Account", "5 MB".
+- **For Step 2:** only check key facts when the outcome is `answered`. A
+  refusal's support line contains "Help" and "1800-123-4567", which would
+  falsely match q15, and a bare "7" would match the phone number. That's
+  why q01 uses "7th" / "7 tareekh" and not just "7".
+
+**Held-out queries (h01–h06, `"heldout": true`)**: 6 new answerable
+questions in casual Hinglish, written after the 0.62 cut was chosen.
+Their scores weren't looked at before this commit:
+
+| id | query | expected |
+|---|---|---|
+| h01 | salary late kyu aati hai | f05 |
+| h02 | aadhar wala photo reject ho gaya | f04 |
+| h03 | bhai weekly bonus milta hai kya | f21 |
+| h04 | kaun kaun se documents lagenge | f02 |
+| h05 | select hua ya nahi kaise pata chalega | f12 |
+| h06 | roz bas 3-4 ghante kaam kar sakta hu | f14 |
+
+They are the first data the threshold never saw. If any of them scores
+below 0.62, the cut blocks real users, and the 24-query table was too
+optimistic.

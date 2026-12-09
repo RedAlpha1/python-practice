@@ -17,13 +17,63 @@ def test_data_files_load_and_every_expected_id_exists():
     queries = E.load_queries()
     ids = {f.id for f in faqs}
 
-    answerable = [q for q in queries if q.expected is not None]
+    tuned = [q for q in queries if not q.heldout]
+    answerable = [q for q in tuned if q.expected is not None]
 
     assert len(faqs) == len(ids) == 30
-    assert len(answerable) == 15
-    assert len(queries) - len(answerable) >= 8  # no-answer cases
-    assert {q.expected for q in answerable} <= ids
+    assert len(answerable) == 15  # the Phase 3 set the threshold was chosen on
+    assert len(tuned) - len(answerable) >= 8  # no-answer cases
+    assert {q.expected for q in queries if q.expected} <= ids
     assert len({q.id for q in queries}) == len(queries)
+
+
+def test_every_answerable_query_has_key_facts_and_no_answer_has_none():
+    for q in E.load_queries():
+        if q.expected is None:
+            assert q.key_facts == [], q.id
+        else:
+            assert q.key_facts and all(f.strip() for f in q.key_facts), q.id
+
+
+def test_heldout_queries_are_answerable_and_enough():
+    heldout = [q for q in E.load_queries() if q.heldout]
+
+    assert len(heldout) >= 5
+    assert all(q.expected is not None for q in heldout)
+
+
+def test_key_facts_come_from_the_faq_answer():
+    # Guards "grade from the source, not from the model": every key fact must
+    # appear in the expected FAQ's answer, except variants of one that does
+    # (Hinglish/Devanagari spellings, number formats), listed here on purpose.
+    variants = {
+        "7 tareekh",
+        "7 tarikh",
+        "7 तारीख",
+        "pichle mahine",
+        "dhokha",
+        "बेंगलुरु",
+        "बेंगलुरू",
+        "15000",
+        "25000",
+        "part time",
+        "2,00,000",
+        "200000",
+        "2 लाख",
+        "2 rupaye",
+        "2 rupay",
+        "₹2",
+        "per km",
+        "kone",
+        "5MB",
+    }
+    answers = {f.id: f.answer.casefold() for f in load_faqs(FAQ_PATH)}
+    for q in E.load_queries():
+        if q.expected is None:
+            continue  # no answer, no key facts (checked above)
+        for fact in q.key_facts:
+            if fact not in variants:
+                assert fact.casefold() in answers[q.expected], (q.id, fact)
 
 
 def test_keyword_rank_puts_most_shared_words_first():

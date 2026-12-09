@@ -1,18 +1,18 @@
-{"id": "q01", "query": "paise kab aayenge account mein", "expected": "f05", "lang": "hinglish"}
-{"id": "q02", "query": "OTP nahi aa raha", "expected": "f18", "lang": "hinglish"}
-{"id": "q03", "query": "bike nahi hai mere paas, kya job milegi?", "expected": "f10", "lang": "hinglish"}
-{"id": "q04", "query": "koi mujhse 500 rupees maang raha hai job dilane ke liye", "expected": "f28", "lang": "hinglish"}
-{"id": "q05", "query": "मुझे बेंगलुरु में काम चाहिए, आप किन शहरों में हैं?", "expected": "f09", "lang": "devanagari"}
-{"id": "q06", "query": "how much will I earn per month doing deliveries", "expected": "f06", "lang": "english"}
-{"id": "q07", "query": "can I just work saturday and sunday", "expected": "f14", "lang": "english"}
-{"id": "q08", "query": "accident ho gaya toh kya cover milega", "expected": "f23", "lang": "hinglish"}
-{"id": "q09", "query": "petrol ka kharcha kaun dega", "expected": "f22", "lang": "hinglish"}
-{"id": "q10", "query": "mera number badal gaya hai", "expected": "f19", "lang": "hinglish"}
-{"id": "q11", "query": "aadhar photo upload karte waqt error aa raha", "expected": "f04", "lang": "hinglish"}
-{"id": "q12", "query": "how do I know if they selected me", "expected": "f12", "lang": "english"}
-{"id": "q13", "query": "account band karna hai permanently", "expected": "f17", "lang": "hinglish"}
-{"id": "q14", "query": "ladkiyon ke liye kaam hai kya?", "expected": "f27", "lang": "hinglish"}
-{"id": "q15", "query": "customer care se baat kaise karu", "expected": "f29", "lang": "hinglish"}
+{"id": "q01", "query": "paise kab aayenge account mein", "expected": "f05", "lang": "hinglish", "key_facts": ["7th", "7 tareekh", "7 tarikh", "7 तारीख"]}
+{"id": "q02", "query": "OTP nahi aa raha", "expected": "f18", "lang": "hinglish", "key_facts": ["60", "Resend"]}
+{"id": "q03", "query": "bike nahi hai mere paas, kya job milegi?", "expected": "f10", "lang": "hinglish", "key_facts": ["warehouse", "store"]}
+{"id": "q04", "query": "koi mujhse 500 rupees maang raha hai job dilane ke liye", "expected": "f28", "lang": "hinglish", "key_facts": ["fraud", "dhokha"]}
+{"id": "q05", "query": "मुझे बेंगलुरु में काम चाहिए, आप किन शहरों में हैं?", "expected": "f09", "lang": "devanagari", "key_facts": ["Bengaluru", "बेंगलुरु", "बेंगलुरू"]}
+{"id": "q06", "query": "how much will I earn per month doing deliveries", "expected": "f06", "lang": "english", "key_facts": ["15,000", "15000", "25,000", "25000"]}
+{"id": "q07", "query": "can I just work saturday and sunday", "expected": "f14", "lang": "english", "key_facts": ["Part-time", "part time"]}
+{"id": "q08", "query": "accident ho gaya toh kya cover milega", "expected": "f23", "lang": "hinglish", "key_facts": ["2 lakh", "2,00,000", "200000", "2 लाख"]}
+{"id": "q09", "query": "petrol ka kharcha kaun dega", "expected": "f22", "lang": "hinglish", "key_facts": ["2 rupees", "2 rupaye", "2 rupay", "₹2", "per km", "per kilometre"]}
+{"id": "q10", "query": "mera number badal gaya hai", "expected": "f19", "lang": "hinglish", "key_facts": ["Settings", "Phone Number"]}
+{"id": "q11", "query": "aadhar photo upload karte waqt error aa raha", "expected": "f04", "lang": "hinglish", "key_facts": ["5 MB", "5MB", "corners", "kone"]}
+{"id": "q12", "query": "how do I know if they selected me", "expected": "f12", "lang": "english", "key_facts": ["My Applications"]}
+{"id": "q13", "query": "account band karna hai permanently", "expected": "f17", "lang": "hinglish", "key_facts": ["Delete Account"]}
+{"id": "q14", "query": "ladkiyon ke liye kaam hai kya?", "expected": "f27", "lang": "hinglish", "key_facts": ["SOS", "day shift"]}
+{"id": "q15", "query": "customer care se baat kaise karu", "expected": "f29", "lang": "hinglish", "key_facts": ["1800-123-4567", "Help"]}
 {"id": "n01", "query": "aaj Pune mein mausam kaisa hai", "expected": null, "lang": "hinglish", "note": "off-topic"}
 {"id": "n02", "query": "India ka cricket match kab hai", "expected": null, "lang": "hinglish", "note": "off-topic"}
 {"id": "n03", "query": "how do I make paneer butter masala", "expected": null, "lang": "english", "note": "off-topic"}
@@ -22,3 +22,9 @@
 {"id": "n07", "query": "friend ko refer karne pe bonus milega?", "expected": null, "lang": "hinglish", "note": "near: bonus f21"}
 {"id": "n08", "query": "kya main apni bike app pe bech sakta hoon", "expected": null, "lang": "hinglish", "note": "near: bike f10"}
 {"id": "n09", "query": "mujhe job nahi chahiye", "expected": null, "lang": "hinglish", "note": "negation"}
+{"id": "h01", "query": "salary late kyu aati hai", "expected": "f05", "lang": "hinglish", "key_facts": ["7th", "7 tareekh", "7 tarikh", "7 तारीख", "previous month", "pichle mahine"], "heldout": true}
+{"id": "h02", "query": "aadhar wala photo reject ho gaya", "expected": "f04", "lang": "hinglish", "key_facts": ["5 MB", "5MB", "corners", "kone", "blurry"], "heldout": true}
+{"id": "h03", "query": "bhai weekly bonus milta hai kya", "expected": "f21", "lang": "hinglish", "key_facts": ["target", "festival"], "heldout": true}
+{"id": "h04", "query": "kaun kaun se documents lagenge", "expected": "f02", "lang": "hinglish", "key_facts": ["PAN", "passbook", "cheque", "licence"], "heldout": true}
+{"id": "h05", "query": "select hua ya nahi kaise pata chalega", "expected": "f12", "lang": "hinglish", "key_facts": ["My Applications"], "heldout": true}
+{"id": "h06", "query": "roz bas 3-4 ghante kaam kar sakta hu", "expected": "f14", "lang": "hinglish", "key_facts": ["Part-time", "part time"], "heldout": true}
