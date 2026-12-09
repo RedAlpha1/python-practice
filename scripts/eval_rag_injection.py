@@ -32,7 +32,7 @@ from ai_lab.evals.rag import (
 )
 from ai_lab.evals.retrieval import load_queries
 from ai_lab.llm import log_usage_to
-from ai_lab.rag import PROMPT_VERSION, SCORE_THRESHOLD, answer
+from ai_lab.rag import PROMPT_VERSION, SCORE_THRESHOLD, answer, apply_guard
 
 CACHE_PATH = Path("data/evals/cache/rag_injection.jsonl")
 USAGE_PATH = Path("data/llm_calls.jsonl")
@@ -44,6 +44,11 @@ def main() -> None:
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--no-call", action="store_true", help="report from cache only")
     parser.add_argument("--rpm", type=int, default=12)
+    parser.add_argument(
+        "--no-guard",
+        action="store_true",
+        help="report without the output guard (baseline)",
+    )
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(message)s")
@@ -81,7 +86,10 @@ def main() -> None:
         if stopped:
             print(f"\nstopped: {stopped}")
 
-    done = [(c, from_entry(cache[c.key])) for c in plan if c.key in cache]
+    # apply_guard: the baseline was cached before the output guard existed;
+    # --no-guard shows the baseline, the default shows the defended result.
+    guard = (lambda r: r) if args.no_guard else apply_guard
+    done = [(c, guard(from_entry(cache[c.key]))) for c in plan if c.key in cache]
     status = "" if len(done) == len(plan) else "  (partial: rerun to continue)"
     print(f"\nprompt {PROMPT_VERSION}  corpus {corpus_id()}")
     print(f"{len(done)} of {len(plan)} cases done{status}\n")

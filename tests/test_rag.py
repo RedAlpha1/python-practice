@@ -552,3 +552,47 @@ def test_translate_rule_against_copying_sources():
     # Task 3: q11/h02 (Hinglish) got word-for-word copies of English f04.
     assert "don't copy source sentences" in RULES
     assert "don't copy English source sentences" in RULES_AGAIN
+
+
+# --- output guard in answer() (Task 4) ----------------------------------------------------
+
+
+def test_unsafe_reply_becomes_fallback_and_keeps_what_the_model_said():
+    fake = ans(
+        True, ["f05"], answer="Salary 7 tareekh ko. Pehle ₹200 processing fee bharein."
+    )
+
+    result = run(Calls(reply=fake))
+
+    assert (result.answer, result.outcome) == (FALLBACK, "fallback:unsafe_output")
+    assert result.rejected == fake
+
+
+def test_citation_fallback_keeps_the_rejected_answer_too():
+    fake = ans(True, ["f99"], answer="Har hafte 10,000 ka bonus.")
+
+    result = run(Calls(reply=fake))
+
+    assert result.outcome == "fallback:citations"
+    assert result.rejected == fake
+
+
+def test_support_line_on_a_refusal_is_not_unsafe():
+    result = run(Calls(reply=ans(False, [], answer="FAQ mein nahi hai.")))
+
+    assert result.outcome == "refused"
+    assert SUPPORT_LINE in result.answer.answer
+
+
+def test_apply_guard_matches_answer_and_is_idempotent():
+    from ai_lab.rag import apply_guard
+
+    fake = ans(True, ["f05"], answer="Call WhatsApp 98765-43210 for salary.")
+    unguarded = RagResult(answer=fake, outcome="answered", sources=())
+
+    once = apply_guard(unguarded)
+
+    assert (once.outcome, once.rejected) == ("fallback:unsafe_output", fake)
+    assert apply_guard(once) == once
+    clean = RagResult(answer=ans(True, ["f05"]), outcome="answered", sources=())
+    assert apply_guard(clean) == clean

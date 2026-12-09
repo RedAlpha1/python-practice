@@ -30,7 +30,7 @@ from ai_lab.evals.rag import (
 )
 from ai_lab.evals.retrieval import load_queries
 from ai_lab.llm import log_usage_to
-from ai_lab.rag import PROMPT_VERSION, SCORE_THRESHOLD, answer
+from ai_lab.rag import PROMPT_VERSION, SCORE_THRESHOLD, answer, apply_guard
 
 USAGE_PATH = Path("data/llm_calls.jsonl")
 K = 3
@@ -45,7 +45,13 @@ def _rate(t: tuple[int, int]) -> str:
 
 
 def _scored(plan: list[PlannedCase], cache: dict[str, CacheEntry]):
-    done = [(c.query, c.run, from_entry(cache[c.key])) for c in plan if c.key in cache]
+    # apply_guard: results cached before the output guard existed get it now,
+    # exactly as answer() would apply it (it only post-processes the reply).
+    done = [
+        (c.query, c.run, apply_guard(from_entry(cache[c.key])))
+        for c in plan
+        if c.key in cache
+    ]
     return done, [score_case(q, r) for q, _, r in done]
 
 

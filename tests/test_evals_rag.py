@@ -564,3 +564,33 @@ def test_both_decisions_acceptable_answer_needs_a_manual_check():
 def test_acceptable_only_takes_answered_or_refused():
     with pytest.raises(ValueError):
         Query(id="x", query="q", expected="f05", lang="english", acceptable=["maybe"])  # pyright: ignore[reportArgumentType]
+
+
+def test_rejected_answer_round_trips_through_the_cache():
+    rejected = RagAnswer(
+        answerable=True, answer="WhatsApp 98765-43210", citations=("f29",)
+    )
+    r = RagResult(
+        answer=FALLBACK,
+        outcome="fallback:unsafe_output",
+        sources=src("f29"),
+        rejected=rejected,
+    )
+
+    entry = to_entry("k", SUPPORT_Q, 0, r, prompt_version="v", model="m")
+
+    assert from_entry(entry) == r
+
+
+def test_old_cache_entries_without_rejected_still_load():
+    entry = to_entry(
+        "k",
+        SALARY_Q,
+        0,
+        result("answered", "7 tareekh.", ["f05"]),
+        prompt_version="v",
+        model="m",
+    )
+    del entry["rejected"]
+
+    assert from_entry(entry).rejected is None

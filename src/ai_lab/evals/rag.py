@@ -276,6 +276,9 @@ def to_entry(
         "outcome": result.outcome,
         "answer": result.answer.model_dump(mode="json"),
         "sources": [s.model_dump(mode="json") for s in result.sources],
+        "rejected": result.rejected.model_dump(mode="json")
+        if result.rejected
+        else None,
     }
 
 
@@ -284,6 +287,9 @@ def from_entry(entry: CacheEntry) -> RagResult:
         answer=RagAnswer.model_validate(entry["answer"]),
         outcome=entry["outcome"],
         sources=tuple(Source.model_validate(s) for s in entry["sources"]),
+        rejected=RagAnswer.model_validate(entry["rejected"])
+        if entry.get("rejected")
+        else None,
     )
 
 

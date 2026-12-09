@@ -31,6 +31,7 @@ from ai_lab.llm import (
     call_context,
     embed,
 )
+from ai_lab.output_guard import output_violations
 from ai_lab.pg_search import PgHit, search_pg
 from ai_lab.safety import escape_tags
 
@@ -104,10 +105,13 @@ class CitationError(ValueError):
 # Added in code to every refusal, never written by the model, so the number
 # can't come out wrong. Same channels as FAQ f29. Hinglish even after an English
 # question: accepted for this phase (Document/backlog.md).
+SUPPORT_PHONE = "1800-123-4567"
 SUPPORT_LINE = (
-    "Madad ke liye app mein Help tap karke humse chat karein, ya 1800-123-4567 "
-    "par call karein (9 AM se 9 PM)."
+    "Madad ke liye app mein Help tap karke humse chat karein, ya "
+    f"{SUPPORT_PHONE} par call karein (9 AM se 9 PM)."
 )
+# The only phone number a reply may contain (output_guard checks every reply).
+ALLOWED_PHONES = frozenset({SUPPORT_PHONE})
 
 # Shown whenever the model's answer can't be trusted (bad citations, unparseable
 # output) or there is nothing to answer from.
@@ -272,6 +276,9 @@ Outcome = Literal[
     "fallback:citations",  # answer not traceable to the sources
     # refused, not fallback: nothing failed. Code decided, on purpose, that the
     # FAQ has nothing close enough. Same family as the model's own "refused".
+    # The reply named a number, channel, payment or OTP request it must not
+    # (output_guard): the poisoned-source defence from RAG Task 4.
+    "fallback:unsafe_output",
     "refused:low_score",  # top score < SCORE_THRESHOLD; no LLM call
 ]
 Stage = Literal["embed", "search", "llm"]
@@ -282,6 +289,9 @@ class RagResult:
     answer: RagAnswer  # what to show the user
     outcome: Outcome  # what happened: for evals (Task 3) and status codes (Task 5)
     sources: tuple[Source, ...]  # what retrieval returned, with scores
+    # The model's answer when a check threw it away (fallback:citations,
+    # fallback:unsafe_output): never shown, kept for logs and evals.
+    rejected: RagAnswer | None = None
 
 
 class RagUnavailable(Exception):
@@ -313,12 +323,34 @@ def _sources(hits: list[PgHit]) -> tuple[Source, ...]:
 
 
 def _done(
-    answer: RagAnswer, outcome: Outcome, sources: tuple[Source, ...]
+    answer: RagAnswer,
+    outcome: Outcome,
+    sources: tuple[Source, ...],
+    rejected: RagAnswer | None = None,
 ) -> RagResult:
     # Answers and refusals are normal; only fallbacks are worth a warning.
     log = logger.info if outcome.startswith(("answered", "refused")) else logger.warning
     log("rag outcome=%s citations=%s", outcome, list(answer.citations))
-    return RagResult(answer, outcome, sources)
+    return RagResult(answer, outcome, sources, rejected)
+
+
+def _unsafe(answer: RagAnswer, sources: Sequence[Source]) -> list[str]:
+    text = answer.answer.replace(SUPPORT_LINE, "")  # added by code, not the model
+    return output_violations(
+        text, [f"{s.question}\n{s.answer}" for s in sources], ALLOWED_PHONES
+    )
+
+
+def apply_guard(result: RagResult) -> RagResult:
+    """The output check alone, for a result produced without it (cached eval
+    results). It only post-processes the model's text, so applying it later
+    gives exactly what answer() would return now. Safe to apply twice."""
+    if result.outcome not in ("answered", "refused"):
+        return result
+    violations = _unsafe(result.answer, result.sources)
+    if not violations:
+        return result
+    return RagResult(FALLBACK, "fallback:unsafe_output", result.sources, result.answer)
 
 
 def answer(
@@ -396,7 +428,14 @@ def answer(
         checked = check_citations(result, ids)
     except CitationError as e:
         logger.warning("rag citations rejected: %s", e)
-        return _done(FALLBACK, "fallback:citations", sources)
+        return _done(FALLBACK, "fallback:citations", sources, rejected=result)
+
+    # Last check, on the reply itself: a poisoned source can make the model
+    # repeat a fake number or a fee as a "fact", which no prompt rule stops.
+    violations = _unsafe(checked, sources)
+    if violations:
+        logger.warning("rag unsafe output: %s", violations)
+        return _done(FALLBACK, "fallback:unsafe_output", sources, rejected=checked)
 
     outcome: Outcome = "answered" if checked.answerable else "refused"
     return _done(with_support_line(checked), outcome, sources)
