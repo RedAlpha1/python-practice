@@ -395,3 +395,81 @@ h04 have strong topic words (aadhar photo, documents), so they're the highest.
 
 **Variation across runs:** q01, n05, n08 and n09 stable over 3 runs; n07
 varies (2 refused, 1 answered).
+
+### Step 4: results (`uv run python scripts/eval_rag.py`, prompt `035bb4ddb54c`)
+
+All 40 cases in one session. The first attempt stopped at 14/40 with
+"rerun tomorrow", which was wrong: the 429 was the free tier's 15-per-minute
+limit, not a daily quota. Fixed in `52f84be` (wait on short 429s, pace at
+12 rpm); the rerun finished from the cache. About 35 generation calls, and no
+daily limit was hit.
+
+| metric | tuned | held-out | all | predicted (all) |
+|---|---|---|---|---|
+| retrieval_hit | 17/17 | 6/6 | **23/23** | 22/23 |
+| decision_correct | 34/34 | 5/6 | **39/40** | 37/40 |
+| answer_correct | 15/17 | 5/5 | **20/22** | 20/21 |
+| citation_correct | 17/17 | 5/5 | **22/22** | 21/21 |
+| language_ok | 28/29 | 5/6 | **33/35** | 31/33 |
+
+Outcomes: answered 22, refused 13, refused:low_score 5 (predicted 22 / 12 / 6).
+Failures: answer 2, language 2, decision 1 (predicted: retrieval 1, decision
+2, answer 1, language 2). All 5 repeated queries gave the same outcome on
+all 3 runs.
+
+**The 5 failing cases, one by one:**
+
+| case | failure | what happened | whose fault |
+|---|---|---|---|
+| q01 run 0, run 1 | answer | "Salary har mahine ki **7 tareek** ko…" | **the grader.** Correct answer; "tareek" (no h) isn't in the key facts. Run 2 wrote "tareekh" and passed. |
+| q12 | language | English question, Hinglish reply ("Apni application status check karne ke liye…") | **the model.** Real. |
+| h02 | language | Hinglish question, English reply: a near-verbatim copy of f04 | **the model.** Real. |
+| h01 | decision | "salary late kyu aati hai" refused | **the label, arguably.** f05 says *when*, not *why late*. The refusal is defensible. |
+
+So the honest numbers are better than the table: the answer accuracy is
+really 22/22 (both misses are the grader). Real model failures: 2 language
+misses in 35 replies, and 1 debatable refusal.
+
+**Predictions that were wrong:**
+- **h06 retrieved and answered** (0.715, f14), not below 0.62. "kuch ghante"
+  matched "a few hours a day" through meaning, not words. I underrated the
+  embeddings on paraphrases.
+- **n07 never answered** (3/3 refused). The Step 5 evidence held.
+- **q03 kept the key fact** ("warehouse aur store jobs").
+- **q05 answered in Devanagari.** The language rule worked for Devanagari.
+- **The language failures went both ways**, not the ones I guessed: an English
+  question got Hinglish (q12), and a Hinglish question got a copy of the English
+  FAQ (h02).
+
+**Held-out vs tuned:** held-out top scores 0.695–0.764 (mean 0.735) vs
+0.668–0.815 (mean ≈ 0.757) for tuned answerable. **None below 0.62**: the
+lowest, h05 at 0.695, is 0.075 above the cut. The 0.62 cut held on data it
+never saw. Caveat: 6 queries, written by me, not by real users. Real users
+write shorter and messier.
+
+### What I learned
+
+1. **Check every failure before trusting the number.** 2 of 5 "failures"
+   were the grader (a transliteration variant), and 1 was a debatable label.
+   The table alone would have sent me to fix the model for a spelling problem.
+2. **Language is the weakest part now, in both directions.** "Hinglish in,
+   Hinglish out" is repeated three times in the prompt, and an English
+   question still got Hinglish. Separately, when the model copies a source
+   almost verbatim, it keeps the source's language (English) even for a
+   Hinglish question. These are two different causes needing two different
+   fixes.
+3. **Retrieval and decisions are solid on this data:** 23/23 retrieved, all
+   near-domain refusals stable over 3 runs. The threshold never blocked a
+   real question.
+4. **Rate limits need two answers:** per-minute means wait, daily means stop.
+   Treating every 429 as daily cost a run; the message has to come from the
+   retry hint, not the status code alone.
+
+### Open decisions (for review)
+
+- **Grader:** add the "7 tareek" spelling, or match a standalone "7" (safe
+  now that the support line is stripped before the check)? Adding variants
+  after seeing outputs should be done in the open, with each one listed.
+- **h01:** keep `expected: f05` (strict), or relabel it as "refusal also
+  acceptable"?
+- **Language fix:** one prompt change for both directions, or separate ones?
