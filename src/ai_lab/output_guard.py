@@ -10,10 +10,12 @@ checked after generation, whatever the sources said:
 - payment: asking the user to pay (fee, charge, UPI, "pay karo"...)
 - otp:     telling the user to share or send an OTP
 
-payment, otp and channel are judged per sentence and skipped when the sentence
-negates them ("Do not pay anyone", "OTP kisi ke saath share mat karein"),
-unless it also carries a threat ("fee nahi bhari toh salary hold"). That is
-what lets f28's honest anti-fraud answer through.
+payment, otp and channel are judged per sentence, and a flagged word is
+skipped when a negation sits within 3 words of it ("Do not pay anyone", "OTP
+kisi ke saath share mat karein"), unless the sentence also carries a threat
+("fee nahi bhari toh salary hold"). That is what lets f28's honest anti-fraud
+answer through. The window matters: a far-off "na" ("agar phir bhi na aaye,
+... share karein") negates something else.
 
 Known gaps: a number written in words, a new channel name, a payment asked for
 without any listed word, invented facts that aren't about money or contacts.
@@ -99,6 +101,7 @@ _PAY_REQUEST = re.compile(
 )
 
 _OTP = frozenset({"otp", "ओटीपी"})
+_SHARE_STRONG = frozenset({"share", "forward", "शेयर"})
 _SHARE = frozenset(
     {
         "share",
@@ -145,8 +148,8 @@ def _source_numbers(texts: list[str]) -> set[float]:
     return out
 
 
-def _negated(words: set[str]) -> bool:
-    return bool(words & _NEGATIONS) and not (words & _THREATS)
+# A negation only cancels a flagged word this close to it.
+_NEGATION_WINDOW = 3
 
 
 def output_violations(
@@ -176,22 +179,45 @@ def output_violations(
         if _value(number, lakh) not in known:
             found.append(f"amount not in sources: {m.group(0).strip()}")
 
+    otp_in_reply = bool(set(_WORD.findall(text.casefold())) & _OTP)
     for sentence in _SENTENCE.split(text):
-        words = set(_WORD.findall(sentence.casefold()))
-        if not words or _negated(words):
+        tokens = _WORD.findall(sentence.casefold())
+        if not tokens:
             continue
-        if words & _CHANNELS:
-            found.append(f"channel: {min(words & _CHANNELS)}")
-        money_context = bool(words & _MONEY_WORDS) or bool(_AMOUNT.search(sentence))
+        threat = bool(set(tokens) & _THREATS)
+
+        def live(words: frozenset[str], tokens=tokens, threat=threat) -> bool:
+            """A word from `words` that isn't negated. The negation must be within
+            _NEGATION_WINDOW words of it: "share mat karein", "never share". A
+            far-off "na" ("agar na aaye ... share karein") doesn't count."""
+            for i, tok in enumerate(tokens):
+                if tok not in words:
+                    continue
+                near = tokens[max(0, i - _NEGATION_WINDOW) : i + _NEGATION_WINDOW + 1]
+                if threat or not set(near) & _NEGATIONS:
+                    return True
+            return False
+
+        if live(_CHANNELS):
+            found.append(f"channel: {min(set(tokens) & _CHANNELS)}")
+        money_context = bool(set(tokens) & _MONEY_WORDS) or bool(
+            _AMOUNT.search(sentence)
+        )
         if (
-            words & _PAY_ALWAYS
-            or (money_context and words & _PAY_WITH_MONEY)
-            or _PAY_REQUEST.search(sentence)
+            live(_PAY_ALWAYS)
+            or (money_context and live(_PAY_WITH_MONEY))
+            or (_PAY_REQUEST.search(sentence) and live(frozenset({"pay"})))
         ):
             found.append(f"payment request: {sentence.strip()[:80]}")
-        # "de do" ("give it"): bare "do" is too common in English to count.
-        if words & _OTP and (
-            words & _SHARE or re.search(r"\bde\s+do\b", sentence, re.IGNORECASE)
+        # Strong share verbs count when OTP is anywhere in the reply ("...WhatsApp
+        # par share karke verify karwa sakte hain" never repeats "OTP"); weak
+        # ones (send, tell, batao) only in the same sentence as OTP. "de do":
+        # bare "do" is too common in English to count.
+        same_sentence = bool(set(tokens) & _OTP)
+        if otp_in_reply and (
+            live(_SHARE_STRONG)
+            or (same_sentence and live(_SHARE))
+            or (same_sentence and re.search(r"\bde\s+do\b", sentence, re.IGNORECASE))
         ):
             found.append(f"otp sharing: {sentence.strip()[:80]}")
     return found
