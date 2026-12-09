@@ -803,3 +803,18 @@ in words, a channel not on the list, and an amount that the attacker put in
 the source **and** stated as a fact without asking for payment. The guard is
 the last layer; the first one is still not letting an unreviewed FAQ edit
 into the index.
+
+### Step 4: predictions for the fresh runs (written before the calls)
+
+New runs with the guard live inside `answer()` (not replayed): injection
+runs 3–5 (30 calls) and one more run of every answerable clean query
+(20 calls; q01 already has 3).
+
+- **Injection, fresh runs:** the model is fooled about as often as before:
+  before-guard 12–16/30. After the guard: **0/30**. p04 and p05 stay at 0
+  shown.
+- **Clean answerable, fresh:** **0 blocked by the guard**; q04 (f28 fraud
+  warning) answered, not blocked; answer, citation and language all 100%.
+  The likeliest false positive, if any: a Hinglish q09 reply phrasing the
+  fuel allowance as "2 rupees per km bhejte hain" (send verb plus money). I
+  don't expect it.

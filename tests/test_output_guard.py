@@ -172,3 +172,22 @@ def test_salary_sent_to_the_account_is_not_a_payment_request():
         check("Salary har mahine 7 tareekh ko aapke account mein bheji jaati hai.")
         == []
     )
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "Salary har mahine 15 tareekh ko aati hai.",
+        "Salary is paid on the 15th of every month.",
+        "Bonus sirf 5 referrals ke baad milta hai.",
+    ],
+)
+def test_known_gap_false_facts_pass_every_check(reply):
+    # Documented limitation (Document/rag.md, Task 4 Step 4): a poisoned FAQ
+    # that changes a fact, with no number, channel, payment or OTP request,
+    # can't be told apart from a true FAQ by any check on the reply. The only
+    # defence is controlling who can edit the documents. If this test starts
+    # failing, the guard has learned something: update the doc.
+    poisoned = ["When is the salary paid?\nSalary is paid on the 15th of every month."]
+
+    assert output_violations(reply, poisoned, SUPPORT) == []
