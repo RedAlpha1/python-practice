@@ -484,12 +484,19 @@ def test_language_rule_covers_refusals_everywhere_the_model_reads():
     # sit in the system rules, the repeated rules and the field description.
     desc = RagAnswer.model_json_schema()["properties"]["answer"]["description"]
 
-    assert "Refusals too" in RULES
+    assert "refusals too" in RULES
     assert "refusals too" in RULES_AGAIN
-    assert "same language as the question" in desc
+    assert desc.count("same language as the question") == 2
 
 
-# --- the score threshold (Task 2) ---------------------------------------------------------
+def test_language_rule_is_symmetric():
+    # Task 3: an English question got a Hinglish reply (q12). English -> English
+    # must be stated as plainly as the Hinglish case, in both rule blocks.
+    for rules in (RULES, RULES_AGAIN):
+        assert "English" in rules and "-> English" in rules
+        assert "Hinglish -> Hinglish" in rules
+    desc = RagAnswer.model_json_schema()["properties"]["answer"]["description"]
+    assert "Hinglish" not in desc  # no one-sided nudge left in the schema
 
 
 def one_hit(score: float, faq_id: str = "f05"):

@@ -496,3 +496,38 @@ write shorter and messier.
 Baseline (prompt `035bb4ddb54c`) rescored from the cache, no new calls:
 answer **22/22** (was 20/22), decision **40/40** (was 39/40). Only the two
 real language failures remain: q12 and h02.
+
+### Language fix 1: a symmetric rule (prompt `db34b85476b4`)
+
+The prompt pushed Hinglish: "(Hinglish too)" in the schema and "Hinglish in,
+Hinglish out" in both rule blocks, but English was never stated as
+strongly. Now, in RULES, RULES_AGAIN and the `answer` description: "same
+language as the question, refusals too: English -> English, Hinglish ->
+Hinglish, Devanagari -> Devanagari". RULES also says: "Match the question,
+not the sources".
+
+Language set, 3 runs each (30 cases): q05 (Devanagari); q06, q07, q12
+(English); h02, q11, q13, h04, h05 (Hinglish, how-to sources easy to copy);
+n07 (Hinglish refusal).
+
+**Prediction:** q12 fixed (3/3 English). h02 still fails at least 2 of 3:
+fix 1 doesn't address copying. "Match the question, not the sources" may
+help a little, but copying is a different cause. No regressions on the
+Hinglish or Devanagari ones. language_ok about 27/30.
+
+**Result (30 calls):** language_ok 25/30 (baseline on the same queries:
+10/12); everything else 100%.
+
+| query | baseline → fix 1 | |
+|---|---|---|
+| q12 (English) | 0/1 → **3/3** | fixed |
+| h02 (Hinglish, f04) | 0/1 → 1/3 | still copying, as predicted |
+| q11 (Hinglish, f04) | 1/1 → **0/3** | **regression**: an English copy of f04 every run |
+| others | all ok → all ok | q05 Devanagari 3/3, English 6/6, Hinglish 9/9 |
+
+The two failures share a source: q11 and h02 both retrieve **f04** (photo
+under 5 MB, not blurry, four corners), a short instruction list that's easy
+to copy word for word. With the one-sided Hinglish push gone, copying wins
+more often. Fix 1 was right for q12 but not enough on its own; fix 2 has to
+target copying. Caveat: the q11 baseline was 1 run. Its earlier Hinglish
+reply may have been lucky, but 0/3 now is a clear signal.
