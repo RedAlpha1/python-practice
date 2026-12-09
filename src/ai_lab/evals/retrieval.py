@@ -8,6 +8,7 @@ import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel
 
@@ -94,6 +95,12 @@ class Query(BaseModel):
     key_facts: list[str] = []
     # Written after the RAG threshold was chosen: not used to tune anything.
     heldout: bool = False
+    # Decisions that count as correct, when both are defensible (h01: "why is
+    # salary late" can be refused, or answered with the date). None: answered
+    # if `expected` is set, not answered otherwise.
+    acceptable: list[Literal["answered", "refused"]] | None = None
+    # What a string check can't verify; a human (later an LLM judge) reads it.
+    manual_check: str = ""
 
 
 def load_queries(path: Path = QUERIES_PATH) -> list[Query]:

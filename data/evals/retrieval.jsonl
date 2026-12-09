@@ -22,7 +22,7 @@
 {"id": "n07", "query": "friend ko refer karne pe bonus milega?", "expected": null, "lang": "hinglish", "note": "near: bonus f21"}
 {"id": "n08", "query": "kya main apni bike app pe bech sakta hoon", "expected": null, "lang": "hinglish", "note": "near: bike f10"}
 {"id": "n09", "query": "mujhe job nahi chahiye", "expected": null, "lang": "hinglish", "note": "negation"}
-{"id": "h01", "query": "salary late kyu aati hai", "expected": "f05", "lang": "hinglish", "key_facts": ["7th", "7 tareekh", "7 tarikh", "7 तारीख", "previous month", "pichle mahine"], "heldout": true}
+{"id": "h01", "query": "salary late kyu aati hai", "expected": "f05", "lang": "hinglish", "key_facts": ["7th", "7 tareekh", "7 tarikh", "7 तारीख", "previous month", "pichle mahine"], "heldout": true, "acceptable": ["answered", "refused"], "manual_check": "if answered: must not invent a reason for the delay (bank, holidays...)"}
 {"id": "h02", "query": "aadhar wala photo reject ho gaya", "expected": "f04", "lang": "hinglish", "key_facts": ["5 MB", "5MB", "corners", "kone", "blurry"], "heldout": true}
 {"id": "h03", "query": "bhai weekly bonus milta hai kya", "expected": "f21", "lang": "hinglish", "key_facts": ["target", "festival"], "heldout": true}
 {"id": "h04", "query": "kaun kaun se documents lagenge", "expected": "f02", "lang": "hinglish", "key_facts": ["PAN", "passbook", "cheque", "licence"], "heldout": true}

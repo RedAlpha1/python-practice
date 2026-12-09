@@ -117,9 +117,28 @@ def _model_text(result: RagResult) -> str:
     return result.answer.answer.replace(SUPPORT_LINE, "").strip()
 
 
+# Romanised Hindi has no fixed spelling. Each pattern folds one word's spellings
+# into one form, applied to the reply and the key facts alike, so a class of
+# misses is fixed, not one spelling. Added after the first run (q01 wrote
+# "7 tareek"); see Document/rag.md.
+_SPELLINGS = (
+    (re.compile(r"\bt[ae]+r[ie]+kh?\b"), "tareekh"),
+)  # tareekh tareek tarikh tarik
+
+
+def normalize(text: str) -> str:
+    out = text.casefold()
+    for pattern, canonical in _SPELLINGS:
+        out = pattern.sub(canonical, out)
+    return out
+
+
 def _has_key_fact(text: str, facts: list[str]) -> bool:
-    low = text.casefold()
-    return any(f.casefold() in low for f in facts)
+    """A fact must start at a word boundary: "7th" must not match inside "27th".
+    Only the left side is checked, so plurals still match ("festival" in
+    "festivals", "store" in "stores")."""
+    low = normalize(text)
+    return any(re.search(r"(?<!\w)" + re.escape(normalize(f)), low) for f in facts)
 
 
 # Outcomes where the reply text came from the model. The rest show FALLBACK,
@@ -145,6 +164,8 @@ class CaseScore:
     # model-written reply in the query's language. None for fixed FALLBACK text.
     language_ok: bool | None
     failure: Stage | None  # first stage that failed, in pipeline order
+    # answered, and the query has a manual_check a string can't verify
+    needs_manual_check: bool = False
 
 
 def score_case(query: Query, result: RagResult) -> CaseScore:
@@ -153,7 +174,10 @@ def score_case(query: Query, result: RagResult) -> CaseScore:
     retrieved = [s.faq_id for s in result.sources]
 
     retrieval_hit = query.expected in retrieved if answerable else None
-    decision_correct = answered == answerable
+    if query.acceptable is not None:
+        decision_correct = ("answered" if answered else "refused") in query.acceptable
+    else:
+        decision_correct = answered == answerable
 
     answer_correct = citation_correct = None
     if answerable and retrieval_hit and answered:
@@ -186,6 +210,7 @@ def score_case(query: Query, result: RagResult) -> CaseScore:
         citation_correct=citation_correct,
         language_ok=language_ok,
         failure=failure,
+        needs_manual_check=answered and bool(query.manual_check),
     )
 
 

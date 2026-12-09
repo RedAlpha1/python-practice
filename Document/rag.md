@@ -473,3 +473,26 @@ write shorter and messier.
 - **h01:** keep `expected: f05` (strict), or relabel it as "refusal also
   acceptable"?
 - **Language fix:** one prompt change for both directions, or separate ones?
+
+## Task 3, review decisions
+
+### Grader and label fixes (made after seeing outputs, listed openly)
+
+- **Spelling fold, not one more variant.** `normalize()` maps tareekh /
+  tareek / tarikh / tarik to one form, in both the reply and the key facts.
+  It was added because q01 runs 0 and 1 wrote "7 tareek". It fixes that class
+  of miss, not one spelling. A bare "7" was rejected: it would pass "7 din
+  mein aayegi" and "17 ko".
+- **Key facts must start at a word boundary.** Writing the "other sevens"
+  test exposed an older bug: "7th" matched inside "27th", so a wrong "27th
+  ko" would have passed q01. Only the left side is checked, so plurals still
+  match ("festival" in "festivals").
+- **h01 accepts both decisions:** `"acceptable": ["answered", "refused"]`.
+  "Why is salary late" isn't answered by f05, so a refusal is right. But
+  "salary 7 tareekh ko aati hai" without an invented cause is a good answer
+  too. If answered, `manual_check` flags it in the report: whether a cause was
+  invented can't be checked by string matching (an LLM-as-judge job, Phase 6).
+
+Baseline (prompt `035bb4ddb54c`) rescored from the cache, no new calls:
+answer **22/22** (was 20/22), decision **40/40** (was 39/40). Only the two
+real language failures remain: q12 and h02.

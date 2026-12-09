@@ -10,6 +10,7 @@ from ai_lab.evals.rag import (
     from_entry,
     load_cache,
     make_plan,
+    normalize,
     run_missing,
     score_case,
     summarize,
@@ -507,3 +508,59 @@ def test_pacing_waits_only_after_cases_that_called_the_llm(tmp_path):
     )
 
     assert waits == [5.0, 5.0, 5.0]
+
+
+# --- grader fixes after the first run ------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "reply", ["7 tareek ko", "7 Tarikh ko", "7 TAREEKH", "7 tarik"]
+)
+def test_tareekh_spellings_all_match_the_key_fact(reply):
+    s = score_case(SALARY_Q, result("answered", f"Salary {reply} aati hai.", ["f05"]))
+
+    assert s.answer_correct is True
+
+
+@pytest.mark.parametrize("reply", ["7 din mein aayegi", "17 ko aati hai", "27th ko"])
+def test_other_sevens_do_not_match(reply):
+    # Why the fix is a spelling fold and not a bare "7".
+    s = score_case(SALARY_Q, result("answered", f"Salary {reply}.", ["f05"]))
+
+    assert s.answer_correct is False
+
+
+def test_normalize_leaves_other_words_alone():
+    assert normalize("Tark aur Target") == "tark aur target"
+
+
+WHY_LATE = Query(
+    id="h01",
+    query="salary late kyu aati hai",
+    expected="f05",
+    lang="hinglish",
+    key_facts=["7 tareekh"],
+    heldout=True,
+    acceptable=["answered", "refused"],
+    manual_check="if answered: must not invent a reason for the delay",
+)
+
+
+def test_both_decisions_acceptable_refusal_is_correct():
+    s = score_case(WHY_LATE, result("refused", "Yeh FAQ iske baare mein nahi batata."))
+
+    assert (s.decision_correct, s.failure, s.needs_manual_check) == (True, None, False)
+
+
+def test_both_decisions_acceptable_answer_needs_a_manual_check():
+    s = score_case(
+        WHY_LATE, result("answered", "Salary 7 tareekh ko aati hai.", ["f05"])
+    )
+
+    assert (s.decision_correct, s.answer_correct, s.failure) == (True, True, None)
+    assert s.needs_manual_check is True
+
+
+def test_acceptable_only_takes_answered_or_refused():
+    with pytest.raises(ValueError):
+        Query(id="x", query="q", expected="f05", lang="english", acceptable=["maybe"])  # pyright: ignore[reportArgumentType]

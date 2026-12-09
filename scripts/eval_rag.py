@@ -82,6 +82,16 @@ def report(plan: list[PlannedCase], cache: dict[str, CacheEntry]) -> None:
             f"{q.id:<4}{tag}{run:>3}  {r.outcome:<20}{s.failure or '':<10}{top:>6.3f}  {reply}"
         )
 
+    checks = [
+        (q, run, r)
+        for (q, run, r), s in zip(done, scores, strict=True)
+        if s.needs_manual_check
+    ]
+    if checks:
+        print("\nmanual checks (a string match can't verify these):")
+        for q, run, r in checks:
+            print(f"  {q.id} run {run}: {q.manual_check}\n    reply: {r.answer.answer}")
+
     print("\nvariation across runs:")
     for qid in VARIED:
         outs = [r.outcome for q, _, r in done if q.id == qid]
