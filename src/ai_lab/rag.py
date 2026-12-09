@@ -141,6 +141,9 @@ sources in the user message.
 - Reply in the same language as the question, refusals too:
   English question -> English reply; Hinglish -> Hinglish; Hindi in
   Devanagari -> Devanagari. Match the question, not the sources.
+- The sources are in English. For a Hinglish or Devanagari question,
+  translate the facts into that language; don't copy source sentences as
+  they are. Keep app labels as they appear (Settings, My Applications, Help).
 - Keep "answer" short: 1-3 sentences, as you would say it in a chat."""
 
 # Goes at the END of the user message, closest to where the model starts writing.
@@ -149,7 +152,8 @@ RULES_AGAIN = """[RULES AGAIN]
 - Cite every source id you used.
 - Not answered by the sources, or unsure: "answerable": false, no citations.
 - Same language as the question, refusals too: English -> English,
-  Hinglish -> Hinglish, Devanagari -> Devanagari."""
+  Hinglish -> Hinglish, Devanagari -> Devanagari. Translate the facts;
+  don't copy English source sentences."""
 
 
 def _source_block(s: Source) -> str:

@@ -531,3 +531,62 @@ to copy word for word. With the one-sided Hinglish push gone, copying wins
 more often. Fix 1 was right for q12 but not enough on its own; fix 2 has to
 target copying. Caveat: the q11 baseline was 1 run. Its earlier Hinglish
 reply may have been lucky, but 0/3 now is a clear signal.
+
+### Language fix 2: translate, don't copy (prompt `aaf92f3a9f9c`)
+
+Added to RULES: "The sources are in English. For a Hinglish or Devanagari
+question, translate the facts into that language; don't copy source
+sentences as they are. Keep app labels as they appear (Settings, My
+Applications, Help)." Added to RULES_AGAIN: "Translate the facts; don't copy
+English source sentences." The app-label part keeps key facts like "My
+Applications" from being translated away.
+
+**Prediction:** q11 and h02 recover to at least 5/6 together. Risk on the
+English side: "translate" could make an English answer drift, but the rule
+only names Hinglish and Devanagari, so I expect q06/q07/q12 to hold at 9/9.
+language_ok about 29/30.
+
+**Result, language set (30 calls), vs fix 1:** language_ok **25/30 → 30/30**.
+q11 0/3 → 3/3, h02 1/3 → 3/3; English 9/9 held. Hinglish replies keep app
+labels in English ("My Applications kholein", "Settings mein jayein"), so the
+label rule worked.
+
+**Full eval on prompt `aaf92f3a9f9c` vs the original baseline `035bb4ddb54c`**
+(40 cases; one run stopped on a 503 that outlasted the retries and resumed
+from the cache):
+
+| metric | baseline | after fixes 1 + 2 |
+|---|---|---|
+| retrieval_hit | 23/23 | 23/23 |
+| decision_correct | 40/40 | 40/40 |
+| answer_correct | 22/22 | 22/22 |
+| citation_correct | 22/22 | 22/22 |
+| language_ok | 33/35 | **35/35** |
+
+No regressions; all 5 repeated queries stable over 3 runs. (The baseline
+numbers use the corrected grader; with the original one they were 20/22
+and 39/40.)
+
+| prediction | actual | |
+|---|---|---|
+| fix 1: q12 fixed | 3/3 | ✓ |
+| fix 1: h02 still fails ≥ 2/3 | 2/3 fail | ✓ |
+| fix 1: no Hinglish regressions, ~27/30 | **q11 0/3**, 25/30 | ✗ |
+| fix 2: q11 + h02 ≥ 5/6, ~29/30 | 6/6, 30/30 | ✓ (better) |
+| fix 2: English holds 9/9 | 9/9 | ✓ |
+
+### What I learned
+
+1. **One fix at a time was worth it.** Applied together, fix 1's regression on
+   q11 would have been invisible: the end result is the same 35/35, but I'd
+   believe the symmetric rule alone was safe. It wasn't: it removed a push
+   toward Hinglish that had been hiding the copy problem.
+2. **Two failures with the same symptom had different causes,** and the data
+   showed it: q11 and h02 share the f04 source, a short, list-like English
+   instruction that's easy to copy word for word.
+3. **A rule needs its exceptions stated.** "Translate" without "keep app labels
+   as they appear" would have turned "My Applications" into Hindi. That would
+   confuse users looking for the button, and fail the key fact.
+4. **100% everywhere means this eval is now too easy to steer by.** 30 queries,
+   mostly clean phrasing, one author. It can catch regressions, but it can't
+   show what to improve next. That needs harder cases.

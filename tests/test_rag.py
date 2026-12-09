@@ -546,3 +546,9 @@ def test_low_score_refusal_logs_the_top_score(caplog):
 
     assert "top=0.5432" in caplog.text
     assert "outcome=refused:low_score" in caplog.text
+
+
+def test_translate_rule_against_copying_sources():
+    # Task 3: q11/h02 (Hinglish) got word-for-word copies of English f04.
+    assert "don't copy source sentences" in RULES
+    assert "don't copy English source sentences" in RULES_AGAIN
