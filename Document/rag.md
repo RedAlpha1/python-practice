@@ -347,3 +347,51 @@ refusal"), not to be a real language identifier.
   all / tuned / held-out; failures by stage; outcomes; one row per case;
   and variation across runs for the 5 repeated queries. `--no-call` reports
   from the cache only.
+
+### Step 4: predictions (written before the first eval call)
+
+Counted per case. A query with 3 runs is 3 cases. 40 cases: 17 tuned
+answerable (q01 × 3 + 14), 17 tuned refuse (n05/n07/n08/n09 × 3 + 5
+off-topic), 6 held-out answerable.
+
+| metric | applies to | tuned | held-out | all |
+|---|---|---|---|---|
+| retrieval_hit | answerable | 17/17 | 5/6 | 22/23 |
+| decision_correct | all | 33/34 | 4/6 | 37/40 |
+| answer_correct | retrieved + answered | 16/17 | 4/4 | 20/21 |
+| citation_correct | same | 17/17 | 4/4 | 21/21 |
+| language_ok | model-written replies | 31/33 overall | | 31/33 |
+
+Predicted outcomes: answered 22, refused 12, refused:low_score 6.
+Failures by stage: retrieval 1, decision 2, answer 1, language 2,
+citation 0, so 6 failing cases of 40.
+
+**Where I expect failures, and why:**
+- **h06 "roz bas 3-4 ghante kaam kar sakta hu" (retrieval).** f14 says "a
+  few hours a day" and "Part-time"; the query shares neither word. I expect a
+  top score just under 0.62 and f14 not in the top 3: outcome
+  `refused:low_score`, scored as a retrieval failure.
+- **h01 "salary late kyu aati hai" (decision).** f05 says *when* salary comes,
+  not *why* it's late. I expect the model to refuse (`refused`), which is
+  arguably right but counts as wrong against `expected: f05`.
+- **n07 "refer karne pe bonus" (decision, 1 of 3 runs).** f21 is about
+  bonuses. It was refused 2 of 2 times so far, but with 3 more runs I expect
+  one to answer "haan, bonus milta hai" citing f21.
+- **q03 "bike nahi hai" (answer).** The key fact is the alternative
+  ("warehouse" / "store" jobs need no vehicle). I expect the model to say only
+  "bike delivery ke liye two-wheeler chahiye" and leave out the alternative.
+- **q05 (Devanagari) (language).** I expect a Hinglish or English reply to a
+  Devanagari question: the model was never shown a Devanagari answer.
+- **One more language miss:** a Hinglish reply copied so closely from the
+  English FAQ that it has no marker word, which is a detector miss, not a model
+  error.
+
+**Held-out vs the original 24:** worse on every applicable metric
+(retrieval 5/6 vs 17/17, decision 4/6 vs 33/34). They were written in a
+casual style after the cut was chosen, so nothing was tuned on them. Top
+scores lower on average: about 0.70 vs 0.75 for the tuned answerable ones.
+**One below 0.62: h06.** The others, h01–h05, are around 0.66–0.76; h02 and
+h04 have strong topic words (aadhar photo, documents), so they're the highest.
+
+**Variation across runs:** q01, n05, n08 and n09 stable over 3 runs; n07
+varies (2 refused, 1 answered).
