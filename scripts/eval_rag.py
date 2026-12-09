@@ -3,6 +3,7 @@
     uv run python scripts/eval_rag.py              # run what's missing, then report
     uv run python scripts/eval_rag.py --runs 5     # more runs for the VARIED queries
     uv run python scripts/eval_rag.py --no-call    # report from the cache only
+    uv run python scripts/eval_rag.py --ids q12,h02 --runs 3 --baseline 035bb4ddb54c
 
 Each result is cached as soon as it arrives (data/evals/cache/rag.jsonl), keyed
 by query, run, prompt version, model, embed model, threshold and k. A run that
@@ -43,9 +44,47 @@ def _rate(t: tuple[int, int]) -> str:
     return f"{k}/{n} {k / n:4.0%}" if n else "-"
 
 
-def report(plan: list[PlannedCase], cache: dict[str, CacheEntry]) -> None:
+def _scored(plan: list[PlannedCase], cache: dict[str, CacheEntry]):
     done = [(c.query, c.run, from_entry(cache[c.key])) for c in plan if c.key in cache]
-    scores = [score_case(q, r) for q, _, r in done]
+    return done, [score_case(q, r) for q, _, r in done]
+
+
+def compare(
+    baseline: list[PlannedCase],
+    current: list[PlannedCase],
+    cache: dict[str, CacheEntry],
+) -> None:
+    """Baseline prompt vs current prompt, on the same queries, cached cases only."""
+    (b_done, b_scores), (c_done, c_scores) = (
+        _scored(baseline, cache),
+        _scored(current, cache),
+    )
+    b, c = summarize(b_scores), summarize(c_scores)
+    print(f"\nbefore / after  ({len(b_done)} vs {len(c_done)} cached cases)")
+    print(f"{'metric':<18}{'baseline':>14}{'current':>14}")
+    for m in METRICS:
+        print(f"{m:<18}{_rate(b.rates[m]):>14}{_rate(c.rates[m]):>14}")
+    print("\nlanguage per query (ok / judged), baseline -> current:")
+    ids = list(dict.fromkeys(q.id for q, _, _ in c_done + b_done))
+    for qid in ids:
+        before, after = _lang(qid, b_done, b_scores), _lang(qid, c_done, c_scores)
+        print(f"  {qid:<4} {before:>5} -> {after}")
+
+
+def _lang(qid: str, done, scores) -> str:
+    """language_ok count for one query: "ok/judged", or "-" if never judged."""
+    vals = [
+        s.language_ok
+        for (q, _, _), s in zip(done, scores, strict=True)
+        if q.id == qid and s.language_ok is not None
+    ]
+    return f"{sum(vals)}/{len(vals)}" if vals else "-"
+
+
+def report(
+    plan: list[PlannedCase], cache: dict[str, CacheEntry], varied: tuple[str, ...]
+) -> None:
+    done, scores = _scored(plan, cache)
     settings = get_settings()
     print(
         f"\nprompt {PROMPT_VERSION}  model {settings.default_model}  "
@@ -93,7 +132,7 @@ def report(plan: list[PlannedCase], cache: dict[str, CacheEntry]) -> None:
             print(f"  {q.id} run {run}: {q.manual_check}\n    reply: {r.answer.answer}")
 
     print("\nvariation across runs:")
-    for qid in VARIED:
+    for qid in varied:
         outs = [r.outcome for q, _, r in done if q.id == qid]
         if outs:
             stable = "stable" if len(set(outs)) == 1 else "VARIES"
@@ -109,6 +148,14 @@ def main() -> None:
     parser.add_argument(
         "--rpm", type=int, default=12, help="max LLM calls per minute (free tier: 15)"
     )
+    parser.add_argument(
+        "--ids", help="comma-separated query ids; each gets --runs runs"
+    )
+    parser.add_argument(
+        "--baseline",
+        metavar="PROMPT_VERSION",
+        help="compare with this prompt's cached results",
+    )
     args = parser.parse_args()
     if args.runs < 1:
         parser.error("--runs must be at least 1")
@@ -117,16 +164,29 @@ def main() -> None:
     log_usage_to(USAGE_PATH)
 
     settings = get_settings()
-    plan = make_plan(
-        load_queries(),
-        args.runs,
-        VARIED,
-        prompt_version=PROMPT_VERSION,
-        model=settings.default_model,
-        embed_model=settings.embed_model,
-        threshold=SCORE_THRESHOLD,
-        k=K,
-    )
+    queries = load_queries()
+    varied = VARIED
+    if args.ids:
+        wanted = [i.strip() for i in args.ids.split(",") if i.strip()]
+        unknown = set(wanted) - {q.id for q in queries}
+        if unknown:
+            parser.error(f"unknown ids: {sorted(unknown)}")
+        queries = [q for q in queries if q.id in wanted]
+        varied = tuple(wanted)
+
+    def plan_for(version: str) -> list[PlannedCase]:
+        return make_plan(
+            queries,
+            args.runs,
+            varied,
+            prompt_version=version,
+            model=settings.default_model,
+            embed_model=settings.embed_model,
+            threshold=SCORE_THRESHOLD,
+            k=K,
+        )
+
+    plan = plan_for(PROMPT_VERSION)
     cache = load_cache()
     if not args.no_call:
         todo = sum(c.key not in cache for c in plan)
@@ -142,7 +202,9 @@ def main() -> None:
         )
         if stopped:
             print(f"\nstopped: {stopped}")
-    report(plan, cache)
+    report(plan, cache, varied)
+    if args.baseline:
+        compare(plan_for(args.baseline), plan, cache)
 
 
 if __name__ == "__main__":
