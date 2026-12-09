@@ -342,27 +342,52 @@ def test_plan_gives_varied_queries_more_runs():
     assert len({c.key for c in plan}) == len(plan)
 
 
+def no_sleep(seconds: float) -> None:
+    raise AssertionError(f"unexpected sleep({seconds})")
+
+
 class FakeAnswer:
     """Answers until `fail_after` calls, then raises `error` every time."""
 
-    def __init__(self, fail_after: int | None = None, error: Exception | None = None):
+    def __init__(
+        self,
+        fail_after: int | None = None,
+        error: Exception | None = None,
+        times: int = 10**9,
+        outcome="refused:low_score",
+    ):
         self.calls: list[str] = []
         self.fail_after = fail_after
         self.error = error
+        self.times = times  # how many times to raise before answering again
+        self.outcome = outcome
 
     def __call__(self, text: str) -> RagResult:
-        if self.fail_after is not None and len(self.calls) >= self.fail_after:
+        if (
+            self.fail_after is not None
+            and len(self.calls) >= self.fail_after
+            and self.times
+        ):
             assert self.error is not None
+            self.times -= 1
             raise self.error
         self.calls.append(text)
-        return result("refused:low_score", FALLBACK.answer)
+        return result(
+            self.outcome,
+            FALLBACK.answer if self.outcome != "answered" else "x",
+            ["f05"] if self.outcome == "answered" else [],
+        )
 
 
-def quota() -> RagUnavailable:
-    e = LLMError("daily quota", status=429, retry_after=50_000)
+def limited(retry_after: float | None) -> RagUnavailable:
+    e = LLMError("429", status=429, retry_after=retry_after)
     err = RagUnavailable("llm", e)
     err.__cause__ = e
     return err
+
+
+def quota() -> RagUnavailable:
+    return limited(50_000)
 
 
 def test_quota_stops_cleanly_and_a_rerun_continues(tmp_path):
@@ -372,7 +397,7 @@ def test_quota_stops_cleanly_and_a_rerun_continues(tmp_path):
 
     # Day 1: quota after the first case.
     day1 = FakeAnswer(fail_after=1, error=quota())
-    stopped = run_missing(plan, {}, day1, **run)
+    stopped = run_missing(plan, {}, day1, sleep=no_sleep, **run)
 
     assert stopped is not None and "quota" in stopped and "q15" in stopped
     assert len(load_cache(path)) == 1  # the finished case was saved
@@ -380,7 +405,7 @@ def test_quota_stops_cleanly_and_a_rerun_continues(tmp_path):
     # Day 2: a fresh process loads the file and only runs what's missing.
     day2 = FakeAnswer()
     cache = load_cache(path)
-    assert run_missing(plan, cache, day2, **run) is None
+    assert run_missing(plan, cache, day2, sleep=no_sleep, **run) is None
     assert day2.calls == [SUPPORT_Q.query, LOAN_Q.query]
     assert len(load_cache(path)) == 3
 
@@ -415,3 +440,70 @@ def test_fully_cached_plan_makes_no_calls(tmp_path):
         is None
     )
     assert fake.calls == []
+
+
+def test_per_minute_limit_waits_and_continues(tmp_path):
+    # The real day-1 failure: a 429 saying "retry in 58.7s" is the per-minute
+    # limit, not the daily quota. Wait and retry the same case.
+    waits: list[float] = []
+    fake = FakeAnswer(fail_after=1, error=limited(58.7), times=1)
+    plan = make_plan(QUERIES, 1, (), **PLAN_ARGS)
+
+    stopped = run_missing(
+        plan,
+        {},
+        fake,
+        prompt_version="v",
+        model="m",
+        path=tmp_path / "c",
+        sleep=waits.append,
+    )
+
+    assert stopped is None
+    assert waits == [pytest.approx(59.7)]
+    assert len(fake.calls) == 3
+
+
+@pytest.mark.parametrize("retry_after", [None, 50_000], ids=["no-hint", "hours"])
+def test_long_or_unknown_wait_is_the_daily_quota(tmp_path, retry_after):
+    plan = make_plan([SALARY_Q], 1, (), **PLAN_ARGS)
+
+    stopped = run_missing(
+        plan,
+        {},
+        FakeAnswer(0, limited(retry_after)),
+        prompt_version="v",
+        model="m",
+        path=tmp_path / "c",
+        sleep=no_sleep,
+    )
+
+    assert stopped is not None and "tomorrow" in stopped
+
+
+def test_pacing_waits_only_after_cases_that_called_the_llm(tmp_path):
+    waits: list[float] = []
+    plan = make_plan(QUERIES, 1, (), **PLAN_ARGS)
+
+    run_missing(
+        plan,
+        {},
+        FakeAnswer(outcome="answered"),
+        prompt_version="v",
+        model="m",
+        path=tmp_path / "c",
+        rpm=12,
+        sleep=waits.append,
+    )
+    run_missing(
+        make_plan([SALARY_Q], 2, ("q01",), **PLAN_ARGS),
+        {},
+        FakeAnswer(),
+        prompt_version="v",
+        model="m",
+        path=tmp_path / "d",
+        rpm=12,
+        sleep=no_sleep,  # low_score: no LLM, no wait
+    )
+
+    assert waits == [5.0, 5.0, 5.0]

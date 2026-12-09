@@ -10,6 +10,7 @@ import hashlib
 import json
 import logging
 import re
+import time
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, fields
@@ -322,6 +323,10 @@ def make_plan(
 AnswerFn = Callable[[str], RagResult]
 
 
+# Outcomes where answer() returned before calling the LLM: no pacing needed.
+_NO_LLM_CALL: tuple[Outcome, ...] = ("refused:low_score", "fallback:no_sources")
+
+
 def run_missing(
     plan: list[PlannedCase],
     cache: dict[str, CacheEntry],
@@ -330,28 +335,45 @@ def run_missing(
     prompt_version: str,
     model: str,
     path: Path = CACHE_PATH,
+    rpm: int = 0,
+    max_wait: float = 120.0,
+    sleep: Callable[[float], None] = time.sleep,
     progress: Callable[[PlannedCase, RagResult], None] | None = None,
 ) -> str | None:
     """Answer every planned case not in the cache, saving each one at once.
 
-    Returns None when everything is done, or why it stopped. Any RagUnavailable
-    stops the run: the next case would fail the same way. A 429 that got this
-    far is the daily quota (per-minute 429s and short 503s are retried inside
-    the LLM client), so the message says to resume tomorrow.
+    Returns None when everything is done, or why it stopped.
+
+    - rpm > 0: after each case that called the LLM, wait so calls stay under
+      `rpm` per minute (the free tier allows 15).
+    - A 429 asking to wait at most `max_wait` seconds is the per-minute limit:
+      wait that long and retry the same case (up to 3 times).
+    - A 429 with a longer or unknown wait is the daily quota: stop, and say to
+      rerun tomorrow. Any other RagUnavailable stops too: the next case would
+      fail the same way.
     """
+    gap = 60.0 / rpm if rpm > 0 else 0.0
     for case in plan:
         if case.key in cache:
             continue
         q = case.query
-        try:
-            with call_context(feature="rag_eval", case=q.id, run=case.run):
-                result = answer_fn(q.query)
-        except RagUnavailable as e:
-            cause = e.__cause__
-            where = f"{q.id} run {case.run} ({e.stage})"
-            if isinstance(cause, LLMError) and cause.status == 429:
-                return f"quota hit at {where}: rerun tomorrow to continue"
-            return f"unavailable at {where}: {cause}. Rerun later to continue"
+        where = f"{q.id} run {case.run}"
+        result: RagResult | None = None
+        for attempt in range(4):
+            try:
+                with call_context(feature="rag_eval", case=q.id, run=case.run):
+                    result = answer_fn(q.query)
+                break
+            except RagUnavailable as e:
+                cause = e.__cause__
+                if not (isinstance(cause, LLMError) and cause.status == 429):
+                    return f"{e.stage} unavailable at {where}: {cause}. Rerun later"
+                wait = cause.retry_after
+                if wait is None or wait > max_wait or attempt == 3:
+                    return f"quota hit at {where} ({e.stage}): rerun tomorrow"
+                logger.warning("rate limited at %s: waiting %.0fs", where, wait + 1)
+                sleep(wait + 1)
+        assert result is not None  # every other path above returned
         entry = to_entry(
             case.key, q, case.run, result, prompt_version=prompt_version, model=model
         )
@@ -359,6 +381,8 @@ def run_missing(
         append_entry(entry, path)
         if progress:
             progress(case, result)
+        if gap and result.outcome not in _NO_LLM_CALL:
+            sleep(gap)
     return None
 
 

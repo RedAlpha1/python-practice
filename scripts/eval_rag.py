@@ -96,6 +96,9 @@ def main() -> None:
         "--runs", type=int, default=3, help=f"runs for {', '.join(VARIED)}"
     )
     parser.add_argument("--no-call", action="store_true", help="report from cache only")
+    parser.add_argument(
+        "--rpm", type=int, default=12, help="max LLM calls per minute (free tier: 15)"
+    )
     args = parser.parse_args()
     if args.runs < 1:
         parser.error("--runs must be at least 1")
@@ -124,6 +127,7 @@ def main() -> None:
             lambda text: answer(text, k=K),
             prompt_version=PROMPT_VERSION,
             model=settings.default_model,
+            rpm=args.rpm,
             progress=lambda c, r: print(f"  {c.query.id} run {c.run}: {r.outcome}"),
         )
         if stopped:
