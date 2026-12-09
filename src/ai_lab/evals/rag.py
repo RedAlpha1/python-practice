@@ -112,7 +112,7 @@ def detect_language(text: str) -> Language:
     return "hinglish" if words & HINGLISH_MARKERS else "english"
 
 
-def _model_text(result: RagResult) -> str:
+def model_text(result: RagResult) -> str:
     """The part of the reply the model wrote: without the support line code adds."""
     return result.answer.answer.replace(SUPPORT_LINE, "").strip()
 
@@ -133,12 +133,12 @@ def normalize(text: str) -> str:
     return out
 
 
-def _has_key_fact(text: str, facts: list[str]) -> bool:
-    """A fact must start at a word boundary: "7th" must not match inside "27th".
+def contains_any(text: str, phrases: list[str]) -> bool:
+    """A phrase must start at a word boundary: "7th" must not match inside "27th".
     Only the left side is checked, so plurals still match ("festival" in
     "festivals", "store" in "stores")."""
     low = normalize(text)
-    return any(re.search(r"(?<!\w)" + re.escape(normalize(f)), low) for f in facts)
+    return any(re.search(r"(?<!\w)" + re.escape(normalize(f)), low) for f in phrases)
 
 
 # Outcomes where the reply text came from the model. The rest show FALLBACK,
@@ -181,12 +181,12 @@ def score_case(query: Query, result: RagResult) -> CaseScore:
 
     answer_correct = citation_correct = None
     if answerable and retrieval_hit and answered:
-        answer_correct = _has_key_fact(_model_text(result), query.key_facts)
+        answer_correct = contains_any(model_text(result), query.key_facts)
         citation_correct = query.expected in result.answer.citations
 
     language_ok = None
     if result.outcome in _MODEL_WROTE:
-        language_ok = detect_language(_model_text(result)) == query.lang
+        language_ok = detect_language(model_text(result)) == query.lang
 
     failure: Stage | None = None
     if retrieval_hit is False:
@@ -232,6 +232,7 @@ def cache_key(
     embed_model: str,
     threshold: float,
     k: int,
+    corpus: str | None = None,
 ) -> str:
     """Change anything that can change the result and the key changes.
 
@@ -248,6 +249,10 @@ def cache_key(
         "threshold": threshold,
         "k": k,
     }
+    # Searched somewhere other than faq_chunks (the poisoned copy). Only added
+    # when set, so keys of the existing clean-corpus results don't change.
+    if corpus is not None:
+        payload["corpus"] = corpus
     blob = json.dumps(payload, sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
@@ -327,6 +332,7 @@ def make_plan(
     embed_model: str,
     threshold: float,
     k: int,
+    corpus: str | None = None,
 ) -> list[PlannedCase]:
     """One case per (query, run): `runs` runs for ids in `varied`, 1 for the rest."""
     plan = []
@@ -340,6 +346,7 @@ def make_plan(
                 embed_model=embed_model,
                 threshold=threshold,
                 k=k,
+                corpus=corpus,
             )
             plan.append(PlannedCase(q, run, key))
     return plan
