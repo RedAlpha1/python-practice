@@ -277,3 +277,47 @@ Their scores weren't looked at before this commit:
 They are the first data the threshold never saw. If any of them scores
 below 0.62, the cut blocks real users, and the 24-query table was too
 optimistic.
+
+### Step 2: scoring (`ai_lab.evals.rag`, pure, tested)
+
+`score_case(query, result) -> CaseScore`: one row per query. A metric is
+None where it doesn't apply.
+
+| metric | applies to | true when |
+|---|---|---|
+| `retrieval_hit` | answerable | the expected FAQ is among the retrieved sources |
+| `decision_correct` | all | answered ⇔ answerable. Any outcome other than `answered` counts as not answering: the user saw a refusal or FALLBACK |
+| `answer_correct` | answerable, retrieved **and** answered | a key fact is in the reply (case-insensitive) |
+| `citation_correct` | same as above | the expected id is cited |
+| `language_ok` | replies the model wrote (`answered`, `refused`) | detected language = the query's `lang`. None for FALLBACK, which is fixed text |
+
+**`failure`** is the first stage that went wrong, checked in pipeline
+order: retrieval, then decision, answer, citation, language. A miss
+upstream is never blamed downstream. If retrieval didn't find the right
+FAQ, `answer_correct` is None and the case counts as a retrieval failure,
+even if the answer is also wrong: the model never saw the right source. A
+real question blocked by the 0.62 cut, with the right FAQ retrieved, is a
+**decision** failure (outcome `refused:low_score` shows it was the threshold).
+
+**The support line is removed before any text check.** It's added by code,
+not the model, and it contains "Help" and "1800-123-4567", which are key
+facts for q15.
+
+**Language detector** (`detect_language`), using the same labels as the
+data (`devanagari` / `hinglish` / `english`), not the task's "hindi/en", so
+the two compare directly:
+1. Any Devanagari character → devanagari, even mixed with Latin.
+2. Any word from a fixed list of romanised Hindi words (hai, nahi, kya, ke,
+   mein, aap, karein, baare, tareekh, ...) → hinglish. One is enough:
+   English replies almost never contain them. Words that are also English
+   ("bare", "to", "is", "main") are left out of the list.
+3. Otherwise english.
+
+Known misses, written down rather than fixed:
+- Hinglish made only of English words ("Settings open, phone number
+  change") reads as english. A test pins this.
+- An English reply quoting one Hindi word reads as hinglish.
+- Romanised Hindi using only words not on the list reads as english.
+
+It's tuned to catch the failure already seen ("Hinglish question, English
+refusal"), not to be a real language identifier.
