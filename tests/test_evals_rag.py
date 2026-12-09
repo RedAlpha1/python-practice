@@ -2,9 +2,29 @@
 
 import pytest
 
-from ai_lab.evals.rag import detect_language, score_case
+import ai_lab.rag as rag_module
+from ai_lab.evals.rag import (
+    append_entry,
+    cache_key,
+    detect_language,
+    from_entry,
+    load_cache,
+    make_plan,
+    run_missing,
+    score_case,
+    summarize,
+    to_entry,
+)
 from ai_lab.evals.retrieval import Query
-from ai_lab.rag import FALLBACK, SUPPORT_LINE, RagAnswer, RagResult, Source
+from ai_lab.llm import LLMError
+from ai_lab.rag import (
+    FALLBACK,
+    SUPPORT_LINE,
+    RagAnswer,
+    RagResult,
+    RagUnavailable,
+    Source,
+)
 
 SALARY_Q = Query(
     id="q01",
@@ -196,3 +216,202 @@ def test_heldout_flag_is_carried_through():
     q = SALARY_Q.model_copy(update={"id": "h01", "heldout": True})
 
     assert score_case(q, result("answered", "7th ko.", ["f05"])).heldout is True
+
+
+# --- cache ---------------------------------------------------------------------------
+
+
+KEY_ARGS = {
+    "prompt_version": "v1",
+    "model": "m",
+    "embed_model": "e",
+    "threshold": 0.62,
+    "k": 3,
+}
+
+
+def test_cache_key_is_stable():
+    assert cache_key("q", 0, **KEY_ARGS) == cache_key("q", 0, **KEY_ARGS)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"prompt_version": "v2"},
+        {"model": "m2"},
+        {"embed_model": "e2"},
+        {"threshold": 0.65},
+        {"k": 5},
+    ],
+    ids=lambda c: next(iter(c)),
+)
+def test_cache_key_changes_with_anything_that_changes_the_result(change):
+    assert cache_key("q", 0, **KEY_ARGS) != cache_key("q", 0, **{**KEY_ARGS, **change})
+
+
+def test_cache_key_changes_with_query_text_and_run():
+    base = cache_key("q", 0, **KEY_ARGS)
+
+    assert cache_key("q!", 0, **KEY_ARGS) != base
+    assert cache_key("q", 1, **KEY_ARGS) != base
+
+
+def test_prompt_version_changes_when_the_rules_change(monkeypatch):
+    before = rag_module.prompt_version()
+
+    monkeypatch.setattr(rag_module, "RULES", rag_module.RULES + "\n- new rule")
+
+    assert rag_module.prompt_version() != before
+
+
+def test_prompt_version_changes_when_rules_again_change(monkeypatch):
+    before = rag_module.prompt_version()
+
+    monkeypatch.setattr(rag_module, "RULES_AGAIN", rag_module.RULES_AGAIN + "\n- x")
+
+    assert rag_module.prompt_version() != before
+
+
+def test_entry_round_trips_to_the_same_result():
+    r = result("answered", "7 tareekh ko.", ["f05"])
+
+    entry = to_entry("k", SALARY_Q, 2, r, prompt_version="v1", model="m")
+
+    assert from_entry(entry) == r
+    assert (entry["id"], entry["run"], entry["outcome"]) == ("q01", 2, "answered")
+
+
+def test_cache_file_round_trip_skips_a_broken_line(tmp_path):
+    path = tmp_path / "rag.jsonl"
+    r = result("refused:low_score", FALLBACK.answer)
+    append_entry(to_entry("k1", LOAN_Q, 0, r, prompt_version="v", model="m"), path)
+    with open(path, "a", encoding="utf-8") as f:
+        f.write('{"half a line\n')  # what a crash mid-write leaves
+
+    cache = load_cache(path)
+
+    assert list(cache) == ["k1"]
+    assert from_entry(cache["k1"]) == r
+
+
+def test_load_cache_missing_file_is_empty(tmp_path):
+    assert load_cache(tmp_path / "nope.jsonl") == {}
+
+
+# --- summarize -----------------------------------------------------------------------
+
+
+def test_summarize_counts_each_metric_only_where_it_applies():
+    scores = [
+        score_case(SALARY_Q, result("answered", "7 tareekh ko aati hai.", ["f05"])),
+        score_case(SALARY_Q, result("refused:low_score", FALLBACK.answer)),
+        score_case(
+            LOAN_Q, result("refused:low_score", FALLBACK.answer, sources=src("f02"))
+        ),
+    ]
+
+    s = summarize(scores)
+
+    assert s.cases == 3
+    assert s.rates["retrieval_hit"] == (2, 2)  # the refuse query has no right FAQ
+    assert s.rates["decision_correct"] == (2, 3)
+    assert s.rates["answer_correct"] == (1, 1)  # only the answered one
+    assert s.rates["language_ok"] == (1, 1)  # FALLBACK text isn't judged
+    assert s.failures == {"decision": 1}
+    assert s.outcomes == {"answered": 1, "refused:low_score": 2}
+
+
+# --- plan and run --------------------------------------------------------------------
+
+PLAN_ARGS = {**KEY_ARGS}
+QUERIES = [SALARY_Q, SUPPORT_Q, LOAN_Q]
+
+
+def test_plan_gives_varied_queries_more_runs():
+    plan = make_plan(QUERIES, 3, ("q01", "n05"), **PLAN_ARGS)
+
+    assert [(c.query.id, c.run) for c in plan] == [
+        ("q01", 0),
+        ("q01", 1),
+        ("q01", 2),
+        ("q15", 0),
+        ("n05", 0),
+        ("n05", 1),
+        ("n05", 2),
+    ]
+    assert len({c.key for c in plan}) == len(plan)
+
+
+class FakeAnswer:
+    """Answers until `fail_after` calls, then raises `error` every time."""
+
+    def __init__(self, fail_after: int | None = None, error: Exception | None = None):
+        self.calls: list[str] = []
+        self.fail_after = fail_after
+        self.error = error
+
+    def __call__(self, text: str) -> RagResult:
+        if self.fail_after is not None and len(self.calls) >= self.fail_after:
+            assert self.error is not None
+            raise self.error
+        self.calls.append(text)
+        return result("refused:low_score", FALLBACK.answer)
+
+
+def quota() -> RagUnavailable:
+    e = LLMError("daily quota", status=429, retry_after=50_000)
+    err = RagUnavailable("llm", e)
+    err.__cause__ = e
+    return err
+
+
+def test_quota_stops_cleanly_and_a_rerun_continues(tmp_path):
+    path = tmp_path / "rag.jsonl"
+    plan = make_plan(QUERIES, 1, (), **PLAN_ARGS)
+    run = {"prompt_version": "v1", "model": "m", "path": path}
+
+    # Day 1: quota after the first case.
+    day1 = FakeAnswer(fail_after=1, error=quota())
+    stopped = run_missing(plan, {}, day1, **run)
+
+    assert stopped is not None and "quota" in stopped and "q15" in stopped
+    assert len(load_cache(path)) == 1  # the finished case was saved
+
+    # Day 2: a fresh process loads the file and only runs what's missing.
+    day2 = FakeAnswer()
+    cache = load_cache(path)
+    assert run_missing(plan, cache, day2, **run) is None
+    assert day2.calls == [SUPPORT_Q.query, LOAN_Q.query]
+    assert len(load_cache(path)) == 3
+
+
+def test_other_outages_stop_with_a_different_message(tmp_path):
+    db_down = RagUnavailable("search", ConnectionError("refused"))
+    db_down.__cause__ = ConnectionError("refused")
+    plan = make_plan([SALARY_Q], 1, (), **PLAN_ARGS)
+
+    stopped = run_missing(
+        plan,
+        {},
+        FakeAnswer(0, db_down),
+        prompt_version="v",
+        model="m",
+        path=tmp_path / "c",
+    )
+
+    assert stopped is not None
+    assert "search" in stopped and "quota" not in stopped
+
+
+def test_fully_cached_plan_makes_no_calls(tmp_path):
+    plan = make_plan(QUERIES, 1, (), **PLAN_ARGS)
+    cache = {c.key: {} for c in plan}
+    fake = FakeAnswer()
+
+    assert (
+        run_missing(
+            plan, cache, fake, prompt_version="v", model="m", path=tmp_path / "c"
+        )
+        is None
+    )
+    assert fake.calls == []

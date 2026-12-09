@@ -6,12 +6,28 @@ upstream is never blamed on a stage downstream: if retrieval didn't find the
 right FAQ, a wrong answer is a retrieval failure, not an answer failure.
 """
 
+import hashlib
+import json
+import logging
 import re
-from dataclasses import dataclass
-from typing import Literal
+from collections import Counter
+from collections.abc import Callable
+from dataclasses import dataclass, fields
+from pathlib import Path
+from typing import Any, Literal
 
 from ai_lab.evals.retrieval import Query
-from ai_lab.rag import SUPPORT_LINE, Outcome, RagResult
+from ai_lab.llm import LLMError, call_context
+from ai_lab.rag import (
+    SUPPORT_LINE,
+    Outcome,
+    RagAnswer,
+    RagResult,
+    RagUnavailable,
+    Source,
+)
+
+logger = logging.getLogger(__name__)
 
 Language = Literal["devanagari", "hinglish", "english"]  # same labels as Query.lang
 Stage = Literal["retrieval", "decision", "answer", "citation", "language"]
@@ -169,4 +185,212 @@ def score_case(query: Query, result: RagResult) -> CaseScore:
         citation_correct=citation_correct,
         language_ok=language_ok,
         failure=failure,
+    )
+
+
+# --- cache ---------------------------------------------------------------------------
+
+CACHE_PATH = Path("data/evals/cache/rag.jsonl")
+
+# {"key", "id", "query", "run", "prompt_version", "model", "outcome",
+#  "answer": {...}, "sources": [{...}, ...]}
+CacheEntry = dict[str, Any]
+
+
+def cache_key(
+    query_text: str,
+    run: int,
+    *,
+    prompt_version: str,
+    model: str,
+    embed_model: str,
+    threshold: float,
+    k: int,
+) -> str:
+    """Change anything that can change the result and the key changes.
+
+    Beyond the prompt and the model: the embedding model, k and the threshold
+    decide what is retrieved and whether the LLM is called at all. The run
+    number is in it so --runs 3 makes 3 real calls.
+    """
+    payload = {
+        "query": query_text,
+        "run": run,
+        "prompt_version": prompt_version,
+        "model": model,
+        "embed_model": embed_model,
+        "threshold": threshold,
+        "k": k,
+    }
+    blob = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def to_entry(
+    key: str,
+    query: Query,
+    run: int,
+    result: RagResult,
+    *,
+    prompt_version: str,
+    model: str,
+) -> CacheEntry:
+    return {
+        "key": key,
+        "id": query.id,
+        "query": query.query,
+        "run": run,
+        "prompt_version": prompt_version,
+        "model": model,
+        "outcome": result.outcome,
+        "answer": result.answer.model_dump(mode="json"),
+        "sources": [s.model_dump(mode="json") for s in result.sources],
+    }
+
+
+def from_entry(entry: CacheEntry) -> RagResult:
+    return RagResult(
+        answer=RagAnswer.model_validate(entry["answer"]),
+        outcome=entry["outcome"],
+        sources=tuple(Source.model_validate(s) for s in entry["sources"]),
+    )
+
+
+def load_cache(path: Path = CACHE_PATH) -> dict[str, CacheEntry]:
+    """key -> entry. Unreadable lines are skipped with a warning, not fatal: a
+    crash mid-write leaves at most one broken last line."""
+    if not path.exists():
+        return {}
+    cache: dict[str, CacheEntry] = {}
+    for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            entry = json.loads(line)
+            cache[entry["key"]] = entry
+        except (json.JSONDecodeError, KeyError, TypeError):
+            logger.warning("skipping %s line %d: not a cache entry", path, lineno)
+    return cache
+
+
+def append_entry(entry: CacheEntry, path: Path = CACHE_PATH) -> None:
+    """One line per result, written as soon as it arrives: a run stopped by the
+    daily quota keeps everything it finished."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
+# --- plan and run ---------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class PlannedCase:
+    query: Query
+    run: int
+    key: str
+
+
+def make_plan(
+    queries: list[Query],
+    runs: int,
+    varied: tuple[str, ...],
+    *,
+    prompt_version: str,
+    model: str,
+    embed_model: str,
+    threshold: float,
+    k: int,
+) -> list[PlannedCase]:
+    """One case per (query, run): `runs` runs for ids in `varied`, 1 for the rest."""
+    plan = []
+    for q in queries:
+        for run in range(runs if q.id in varied else 1):
+            key = cache_key(
+                q.query,
+                run,
+                prompt_version=prompt_version,
+                model=model,
+                embed_model=embed_model,
+                threshold=threshold,
+                k=k,
+            )
+            plan.append(PlannedCase(q, run, key))
+    return plan
+
+
+AnswerFn = Callable[[str], RagResult]
+
+
+def run_missing(
+    plan: list[PlannedCase],
+    cache: dict[str, CacheEntry],
+    answer_fn: AnswerFn,
+    *,
+    prompt_version: str,
+    model: str,
+    path: Path = CACHE_PATH,
+    progress: Callable[[PlannedCase, RagResult], None] | None = None,
+) -> str | None:
+    """Answer every planned case not in the cache, saving each one at once.
+
+    Returns None when everything is done, or why it stopped. Any RagUnavailable
+    stops the run: the next case would fail the same way. A 429 that got this
+    far is the daily quota (per-minute 429s and short 503s are retried inside
+    the LLM client), so the message says to resume tomorrow.
+    """
+    for case in plan:
+        if case.key in cache:
+            continue
+        q = case.query
+        try:
+            with call_context(feature="rag_eval", case=q.id, run=case.run):
+                result = answer_fn(q.query)
+        except RagUnavailable as e:
+            cause = e.__cause__
+            where = f"{q.id} run {case.run} ({e.stage})"
+            if isinstance(cause, LLMError) and cause.status == 429:
+                return f"quota hit at {where}: rerun tomorrow to continue"
+            return f"unavailable at {where}: {cause}. Rerun later to continue"
+        entry = to_entry(
+            case.key, q, case.run, result, prompt_version=prompt_version, model=model
+        )
+        cache[case.key] = entry
+        append_entry(entry, path)
+        if progress:
+            progress(case, result)
+    return None
+
+
+# --- summary --------------------------------------------------------------------------
+
+METRICS = (
+    "retrieval_hit",
+    "decision_correct",
+    "answer_correct",
+    "citation_correct",
+    "language_ok",
+)
+
+
+@dataclass(frozen=True)
+class Summary:
+    cases: int
+    rates: dict[str, tuple[int, int]]  # metric -> (true, applicable)
+    failures: Counter[str]  # stage -> count; cases with no failure not counted
+    outcomes: Counter[str]
+
+
+def summarize(scores: list[CaseScore]) -> Summary:
+    """Each metric over the cases where it applies (None is left out, not False)."""
+    assert {f.name for f in fields(CaseScore)} >= set(METRICS)
+    rates = {}
+    for m in METRICS:
+        values = [getattr(s, m) for s in scores if getattr(s, m) is not None]
+        rates[m] = (sum(values), len(values))
+    return Summary(
+        cases=len(scores),
+        rates=rates,
+        failures=Counter(s.failure for s in scores if s.failure),
+        outcomes=Counter(s.outcome for s in scores),
     )

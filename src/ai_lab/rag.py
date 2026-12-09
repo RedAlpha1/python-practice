@@ -12,6 +12,8 @@ Two kinds of failure, kept apart:
   app can retry. An outage must not look like "I don't know".
 """
 
+import hashlib
+import json
 import logging
 import re
 from collections.abc import Callable, Sequence
@@ -185,6 +187,29 @@ def build_rag_prompt(question: str, sources: Sequence[Source]) -> RagPrompt:
     return RagPrompt(system=RULES, prompt=prompt)
 
 
+def prompt_version() -> str:
+    """Short hash of everything that shapes the model's reply: the system rules,
+    the prompt layout (sources, question, RULES_AGAIN) and the response schema
+    with its field descriptions. Any edit to them changes it, so cached eval
+    results from an older prompt are never compared with a new one."""
+    sample = build_rag_prompt(
+        "question", [Source(faq_id="f00", question="q", answer="a", score=0.0)]
+    )
+    blob = json.dumps(
+        {
+            "system": sample.system,
+            "prompt": sample.prompt,
+            "schema": RagAnswer.model_json_schema(),
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:12]
+
+
+PROMPT_VERSION = prompt_version()
+
+
 # --- checking the answer -------------------------------------------------------------
 
 
@@ -347,7 +372,12 @@ def answer(
 
     p = build_rag_prompt(question, sources)
     try:
-        with call_context(feature="rag", retrieved=ids, scores=scores):
+        with call_context(
+            feature="rag",
+            prompt_version=PROMPT_VERSION,
+            retrieved=ids,
+            scores=scores,
+        ):
             result, _ = ask_fn(p.prompt, RagAnswer, system=p.system)
     except StructuredOutputError as e:
         logger.warning("rag bad output: %s", e)

@@ -321,3 +321,29 @@ Known misses, written down rather than fixed:
 
 It's tuned to catch the failure already seen ("Hinglish question, English
 refusal"), not to be a real language identifier.
+
+### Step 3: the runner (`scripts/eval_rag.py`)
+
+- **Plan:** 30 queries × 1 run, plus 3 runs for q01, n05, n07, n08 and n09
+  (`--runs`), so **40 cases**. 5 are refused by the threshold for free;
+  about 35 need Gemini, which is more than one day's 20.
+- **Cache:** `data/evals/cache/rag.jsonl`, one line written per result as
+  soon as it arrives. It's tracked in git like the injection and intent
+  caches, so the report can be rebuilt without spending calls. The key is
+  query text, run, `PROMPT_VERSION`, model, embed model, threshold and k.
+  The last three change results too: a new threshold can turn a cached
+  "answered" into `refused:low_score`.
+- **`PROMPT_VERSION`** (`ai_lab.rag`): a hash of the system rules, a sample
+  prompt (which captures RULES_AGAIN and the layout) and the response schema
+  with its field descriptions. Edit any of them and every cache entry misses.
+  It's also attached to each usage record.
+- **Stopping:** any `RagUnavailable` stops the run, since the next case
+  would fail the same way. A 429 that reaches the runner is the daily quota
+  (short 503s and per-minute 429s are retried inside the LLM client), so it
+  prints "rerun tomorrow". Everything finished so far is already saved. A
+  test simulates day 1 stopping on quota and day 2 resuming with only the
+  missing cases.
+- **Report:** "N of M cases done (partial)" until complete; each metric for
+  all / tuned / held-out; failures by stage; outcomes; one row per case;
+  and variation across runs for the 5 repeated queries. `--no-call` reports
+  from the cache only.
