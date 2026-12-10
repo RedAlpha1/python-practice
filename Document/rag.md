@@ -984,3 +984,101 @@ the event loop and every request with it. So blocking libraries go in a
 `run_in_threadpool`. Going fully async means async versions of every I/O
 dependency (the DB driver and pool, the LLM client, even the retry sleep),
 not just the keyword."
+
+### Step 4: latency per stage
+
+`answer()` times each stage (`rag.Stages`): embed, search, llm (including
+`retry_llm`'s waits), guard (citation check + output guard), and total. The
+API logs them in one line per request, next to request_id and outcome, and
+returns them in a `Server-Timing` header. `scripts/load_test.py` reads that
+header: 20 retrieval-eval questions at concurrency 1, then the same 20 at
+concurrency 5, with a 65 s pause between rounds so each starts with a fresh
+per-minute quota.
+
+#### Predictions (written before the first run)
+
+What the setup implies: all 30 questions already have cached embeddings, so
+**embed measures a dict lookup, not Gemini**. Questions under the 0.62
+threshold skip the LLM; the rest make one real generation call each, on
+the free tier's 15 requests per minute.
+
+| stage | concurrency 1, p50 | why |
+|---|---|---|
+| embed | < 1 ms | sha256 + dict lookup |
+| search | 3–10 ms | pool checkout with a ping (one round trip) + exact scan of 30 rows |
+| llm | ~1,000 ms | the live `/ask` calls so far took 0.7–0.9 s end to end |
+| guard | < 1 ms | regexes over a 1–3 sentence reply |
+| total | ≈ llm + 10 ms | |
+
+1. **llm dominates:** over 95% of total for every request that calls it.
+   Everything we control together is about 1% of the time.
+2. **Concurrency 1:** ~16 LLM calls in ~20 s is slightly over 15/min, so
+   at most one 429. p95 llm ~2 s (Gemini's own variance); a 429, if it
+   happens, shows up in max as a 10–60 s wait.
+3. **Concurrency 5, the quota decides p95:**
+   - Without a quota, p50 would stay ~1 s. The work is I/O, 5 threads wait
+     side by side, and the pool (10) is bigger than 5. Wall time would drop
+     from ~20 s to ~5 s.
+   - With it, ~16 calls land in ~5 s, so the last few get 429s and wait
+     for the minute to reset. Predict p50 llm ~1.2 s, but **p95 total
+     20–60 s** (the 2nd-slowest of 20 is a 429 victim), and wall time set
+     by that wait, not by 20/5 × 1 s.
+   - search p95 unchanged; 0 requests end in 503 (`retry_llm` waits out
+     a per-minute 429 and succeeds).
+
+#### Results (`uv run python scripts/load_test.py`, 2026-12-10)
+
+Same 20 questions per round: 15 answered, 1 refused, 4 `refused:low_score`
+(no LLM call), in both rounds. 32 generation calls, 0 retries, 0 errors.
+
+| stage | c=1 p50 | c=1 p95 | c=5 p50 | c=5 p95 |
+|---|---|---|---|---|
+| embed | 0.0 ms | 0.0 ms | 0.0 ms | 0.0 ms |
+| search | 4.3 ms | 4.7 ms | 4.4 ms | 9.3 ms |
+| llm (16 calls) | 673 ms | 977 ms | 868 ms | 1,082 ms |
+| guard | 0.2 ms | 0.4 ms | 0.2 ms | 0.3 ms |
+| total | 636 ms | 837 ms | 772 ms | 981 ms |
+| client round trip | 640 ms | 841 ms | 776 ms | 985 ms |
+| **wall time, 20 requests** | **11.2 s** | | **3.0 s** | |
+
+Total p50 is below llm p50 because total includes the 4 low-score
+requests (~5 ms each, no LLM). The warm-up request paid the one-time
+embedding-cache load (embed = 26 ms); after that embed is a dict lookup.
+
+**Predictions vs results:**
+
+1. llm dominates ✓. For answered requests, llm is ~99% of total. Embed,
+   search and guard together are ~5 ms of a ~700–1,000 ms request.
+   Speeding up our own code can't move the user's wait: only a faster
+   model, a shorter prompt or output, a cache of answers, or streaming
+   would.
+2. Concurrency 1 ✓, and better than predicted: p95 llm 977 ms (predicted
+   ~2 s), no 429.
+3. Concurrency 5 ✗ on the quota: **no 429s at all**, even with 16 calls
+   in 3 s. The 15/min limit measured in Task 3 didn't apply this time. I
+   can't tell from here whether the limit for this model is higher or the
+   project's tier changed; AI Studio's rate-limit page would say. So the
+   "without a quota" case happened:
+   - wall time 11.2 s → 3.0 s (3.7× the throughput);
+   - p50 llm +29% (673 → 868 ms), p95 total +17% (837 → 981 ms): five
+     parallel calls are each a bit slower on Gemini's side, but the
+     tail didn't blow up;
+   - search p95 doubled (4.7 → 9.3 ms), predicted unchanged ✗. Likely
+     the pool growing: it starts with 2 connections, and 5 parallel
+     searches made it open 3 more (each a TCP + auth handshake). Not
+     verified; it's ~5 ms either way.
+
+**What I learned:**
+
+- **Measure before optimizing.** Everything we own is ~1% of the
+  latency. Shaving the search from 4 ms to 1 ms would be invisible.
+- **Concurrency bought throughput, not latency.** 5 users at once get
+  answers ~0.1–0.2 s slower each, and the server finishes 3.7× more per
+  second. The thread pool did its job: blocking calls waited side by side.
+- **The quota was the risk I predicted and it didn't show.** That's not
+  the same as not having one: a real load test should first find the
+  limit, because past it p95 jumps from ~1 s to the retry wait (up to
+  60 s in `retry_llm`).
+- **20 requests is too few for a solid p95.** Nearest-rank p95 of 20 is
+  the 19th value; of the 16 llm calls it is the slowest one. One slow
+  call sets it. Good enough to compare stages, not to promise an SLO.
