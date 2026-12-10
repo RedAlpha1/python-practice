@@ -9,14 +9,20 @@ from pgvector.psycopg import register_vector
 from ai_lab.config import get_settings
 
 
-def connect() -> psycopg.Connection:
+def connect(*, connect_timeout: int | None = None) -> psycopg.Connection:
     """Open a connection to DATABASE_URL, ready to send and receive vectors.
 
     register_vector teaches psycopg the vector/halfvec types, so a NumPy array
     can be passed as a query parameter and comes back as one. It needs the
     extension to exist, so run sql/001_init.sql first.
+
+    connect_timeout (seconds): without it, a host that drops packets makes the
+    call hang. None keeps libpq's default (wait forever).
     """
-    conn = psycopg.connect(get_settings().database_url.get_secret_value())
+    conn = psycopg.connect(
+        get_settings().database_url.get_secret_value(),
+        connect_timeout=connect_timeout,
+    )
     register_vector(conn)
     return conn
 
