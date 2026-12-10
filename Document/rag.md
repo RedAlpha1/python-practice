@@ -891,3 +891,96 @@ stop commands, the output guard stops a known list of harms, but **the only
 defence against a false fact is controlling who can edit the documents**:
 reviewed FAQ changes, an audit log, and no path from user content into the
 index. That's a process and access-control fix, not a prompt fix.
+
+## Task 5: the API
+
+Endpoints, status codes and the connection pool: `Document/api.md`.
+
+### Step 3: sync vs async
+
+**Decision: `def` endpoints for now.** `answer()` stays synchronous.
+
+#### Why `async def` + the sync `answer()` would be a bug
+
+FastAPI serves every `async def` endpoint from one thread, the event loop.
+The loop handles many requests at once only by switching between them at
+each `await`. A coroutine that says "I'm waiting, run someone else" hands
+control back. A coroutine that never awaits never hands it back.
+
+`answer()` never awaits. It calls the Gemini SDK, psycopg and `time.sleep`,
+and each of those holds the thread until the network replies. Put it inside
+`async def ask()` and, for the second or so Gemini takes, the loop is stuck
+inside that one request. Nobody else gets served. Not other `/ask` calls,
+not `/health`, not even reading a new request off the socket. N users at once means
+N seconds for the last one, one after another.
+
+A one-off experiment measured it (table in `Document/api.md`): 10
+concurrent 1-second requests took **10 s** with `async def` + a blocking
+call and **1 s** with `def`. An instant `/ping` waited **10 s** instead of
+1 ms. In production a health probe that slow times out, the load balancer
+marks the instance dead, and a slow LLM turns into an outage.
+
+It's worse in this codebase than in the experiment: `retry_llm` backs off
+with `time.sleep`, and on a Gemini 429 it can wait up to **60 s** (the
+server's `retryDelay`). In `async def`, one rate-limited request would
+freeze the whole server for a minute.
+
+Why `def` is safe: FastAPI runs a plain `def` endpoint on a worker thread
+(anyio's pool, 40 threads by default), so the blocking happens off the
+loop. The cost is that threads are capped: request 41 waits for a free
+thread (80 requests took 2.1 s, two waves of 40). A 60 s retry sleep also
+holds one of the 40 for the whole minute.
+
+Android version: the event loop is the main thread. `async def` + blocking
+call is network I/O on the main thread (an ANR). A `def` endpoint is
+`withContext(Dispatchers.IO)`.
+
+The keyword is not the point. **`async def` doesn't make code
+non-blocking, it only permits `await`.** Code is only as async as the
+slowest sync call inside it.
+
+#### What a fully async version would need
+
+Every blocking call on the request path has to become something you can
+await. Changing `def` to `async def` alone does nothing:
+
+| piece | today (sync) | async version |
+|---|---|---|
+| Gemini calls | `client.models.generate_content`, `embed_content` | `client.aio.models.generate_content`, `client.aio.models.embed_content` (same `google-genai` SDK, already installed) |
+| Postgres | `psycopg.Connection`, `ConnectionPool` | `psycopg.AsyncConnection`, `psycopg_pool.AsyncConnectionPool`, with `await conn.execute(...)` |
+| pgvector types | `register_vector` | `register_vector_async` as the pool's `configure` |
+| retry backoff | `retry_llm` sleeps with `time.sleep` | an async decorator that does `await asyncio.sleep(...)` |
+| the RAG pipeline | `answer()`, `search_pg()`, `ask_structured()`, `embed()` | `async def` versions that `await` each step; `answer_async()` next to `answer()`, so scripts and evals keep the sync one |
+| embedding cache | file reads and appends in `embed()` | small and local, so it could stay sync, or move to a thread with `asyncio.to_thread` |
+| the endpoint | `def ask(...)` | `async def ask(...)` calling `await answer_async(...)` |
+| tests | plain pytest | `pytest-asyncio` (or anyio's plugin) for the async functions |
+
+Things that keep working: `call_context` uses a `ContextVar`, and each
+asyncio task gets its own copy, so usage tags don't leak between
+concurrent requests.
+
+The trap in a half-migration: one sync call left anywhere on the path (a
+helper that still uses the sync client, a sync file write, a CPU-heavy
+step like parsing a big JSON or tokenizing) freezes the loop again. And
+nothing warns you: it still returns correct answers, just one user at a
+time. A test that fires concurrent requests and checks a `/ping` stays
+fast is the only real check.
+
+#### When is async worth it?
+
+Here, not yet: 40 threads already serve 40 concurrent users, and the app
+won't see that many soon. Async pays off when the service spends most of
+its time waiting on I/O for many users at once (hundreds or thousands of
+open requests, streaming replies, websockets). There a coroutine costs a
+few KB, while a thread needs its own stack (hundreds of KB to MBs,
+depending on the OS) and OS scheduling.
+CPU-heavy work is a different problem: neither threads (Python's GIL) nor
+async help, so it goes in a process pool or a separate worker.
+
+**Interview answer, short:** "`async def` only lets code await; it
+doesn't make blocking calls non-blocking. A sync call inside one stalls
+the event loop and every request with it. So blocking libraries go in a
+`def` endpoint, which FastAPI runs on a thread pool, or behind
+`run_in_threadpool`. Going fully async means async versions of every I/O
+dependency (the DB driver and pool, the LLM client, even the retry sleep),
+not just the keyword."

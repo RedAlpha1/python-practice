@@ -3,6 +3,56 @@
 `src/ai_lab/api.py`: `POST /ask` and `GET /health` around `rag.answer()`.
 Run with `uv run uvicorn ai_lab.api:app --reload`. Docs are at `/docs`.
 
+## Sync vs async endpoints
+
+`answer()` is synchronous: it blocks its thread while it waits on Gemini and
+Postgres. That decides how the endpoint is declared:
+
+- **`def ask(...)`** (what `api.py` uses): FastAPI runs it on a worker
+  thread from a pool (anyio, 40 threads by default). The event loop, the one
+  thread that accepts connections and runs every `async def`, stays free.
+- **`async def ask(...)` calling `answer()`**: the endpoint runs **on** the
+  event loop. While `answer()` waits, the loop can do nothing else, so every
+  request from every user waits, `/health` included.
+
+Android analogy: the event loop is the main thread. A blocking call inside
+`async def` is a network call on the main thread, and the whole app freezes
+(on Android that's an ANR). A `def` endpoint is like
+`withContext(Dispatchers.IO)`: the blocking work moves to a thread pool, and
+that pool has a cap too (IO's is 64 threads, anyio's is 40).
+
+### Measured (one-off experiment, 2026-12-10)
+
+A throwaway FastAPI app on a real uvicorn server (the script was not kept).
+Each slow request blocks for 1 s with `time.sleep`, the way `answer()` waits
+on Gemini. N requests are sent at once with `httpx.AsyncClient`, and meanwhile an instant `GET /ping` stands in
+for "every other user". Same numbers on 3 runs:
+
+| endpoint | n | wall time | worst `/ping` |
+|---|---|---|---|
+| `def` + blocking call | 10 | 1.02 s | 1 ms |
+| **`async def` + blocking call** | 10 | **10.06 s** | **10,002 ms** |
+| `async def` + `await run_in_threadpool(blocking)` | 10 | 1.02 s | 3 ms |
+| `async def` + `await asyncio.sleep` (real async I/O) | 10 | 1.01 s | 1 ms |
+| `def` + blocking call | 80 | 2.11 s | 2 ms |
+| `async def` + real async I/O | 80 | 1.53 s | 214–287 ms |
+
+- **The bug:** `async def` around blocking code ran the 10 requests one
+  after another (10 s instead of 1 s). A ping that should take 1 ms waited
+  10 s. A health probe would time out and the load balancer would mark the
+  instance dead.
+- **`def` with 80 requests took 2 s:** 40 threads, so the requests ran in
+  two waves of 40. That is the thread pool's limit, and the reason
+  `max_size=10` connections is enough: a request holds a connection only
+  for the search.
+- **Real async I/O** has no thread cap: 80 requests finished in about one
+  wait. The extra 0.5 s and the slower pings in that row were not
+  investigated. A likely cause is opening 80 connections at once with the
+  client and server on the same machine.
+
+Why this is a bug, what a fully async version needs, and the interview
+answer: `Document/rag.md`, "Task 5, Step 3".
+
 ## Connection pool
 
 One `psycopg_pool.ConnectionPool` per process. FastAPI's `lifespan` creates it
