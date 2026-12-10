@@ -1,6 +1,7 @@
 """rag.py's pure parts: prompt building and citation checks. No LLM, no database."""
 
 import re
+import time
 
 import psycopg
 import pytest
@@ -21,6 +22,7 @@ from ai_lab.rag import (
     RagResult,
     RagUnavailable,
     Source,
+    Stages,
     answer,
     build_rag_prompt,
     check_citations,
@@ -603,3 +605,62 @@ def test_apply_guard_matches_answer_and_is_idempotent():
     assert apply_guard(once) == once
     clean = RagResult(answer=ans(True, ["f05"]), outcome="answered", sources=())
     assert apply_guard(clean) == clean
+
+
+# --- stage timings (Task 5 Step 4) ---------------------------------------------------
+
+
+class SlowCalls(Calls):
+    def __call__(self, prompt, schema, system=None):
+        time.sleep(0.05)
+        return super().__call__(prompt, schema, system)
+
+
+def test_answered_times_every_stage():
+    result = run(SlowCalls(reply=ans(True, ["f05"])))
+
+    t = result.timings_ms
+    assert set(t) == {"embed", "search", "llm", "guard", "total"}
+    assert t["llm"] >= 50
+    stages = t["embed"] + t["search"] + t["llm"] + t["guard"]
+    assert t["total"] >= stages - 0.5  # each value is rounded to 0.1 ms
+
+
+def test_low_score_has_no_llm_timing():
+    def low(vec, k, category):
+        return [PgHit("f05", 0, "q\na", "pay", SCORE_THRESHOLD - 0.1)]
+
+    result = run(Calls(reply=ans(True, ["f05"])), search=low)
+
+    assert result.outcome == "refused:low_score"
+    assert set(result.timings_ms) == {"embed", "search", "total"}
+
+
+def test_citation_fallback_still_times_the_guard():
+    result = run(Calls(reply=ans(True, ["f99"])))
+
+    assert result.outcome == "fallback:citations"
+    assert "guard" in result.timings_ms
+
+
+def test_rag_unavailable_carries_timings_up_to_the_failed_stage():
+    class SlowFail(Calls):
+        def __call__(self, prompt, schema, system=None):
+            time.sleep(0.05)
+            raise LLMError("quota", status=429)
+
+    with pytest.raises(RagUnavailable) as info:
+        run(SlowFail())
+
+    t = info.value.timings_ms
+    assert set(t) == {"embed", "search", "llm", "total"}
+    assert t["llm"] >= 50
+
+
+def test_stages_records_a_stage_that_raises():
+    stages = Stages()
+
+    with pytest.raises(ValueError), stages("search"):
+        raise ValueError("boom")
+
+    assert "search" in stages.done()

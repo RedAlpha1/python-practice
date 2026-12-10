@@ -1,6 +1,7 @@
 """HTTP layer only: answer() and the DB check are swapped out, so no Gemini,
 no Postgres. rag.py's own tests cover what answer() does."""
 
+import logging
 from typing import get_args
 
 import psycopg
@@ -37,6 +38,13 @@ ANSWERED = RagResult(
     ),
     outcome="answered",
     sources=(SALARY, BANK),
+    timings_ms={
+        "embed": 0.4,
+        "search": 7.9,
+        "llm": 950.3,
+        "guard": 0.3,
+        "total": 960.1,
+    },
 )
 
 
@@ -246,3 +254,45 @@ def test_health_does_not_call_answer(client, calls):
     client.get("/health")
 
     assert calls == []
+
+
+# --- timings (Task 5 Step 4) ---------------------------------------------------------
+
+
+def test_ask_returns_stage_timings_in_server_timing(client):
+    r = client.post("/ask", json={"question": "salary kab aati hai?"})
+
+    assert r.headers["Server-Timing"] == (
+        "embed;dur=0.4, search;dur=7.9, llm;dur=950.3, guard;dur=0.3, total;dur=960.1"
+    )
+
+
+def test_one_log_line_per_ask_with_request_id_outcome_and_timings(client, caplog):
+    with caplog.at_level(logging.INFO, logger="ai_lab.api"):
+        r = client.post("/ask", json={"question": "salary kab aati hai?"})
+
+    lines = [m for m in caplog.messages if r.headers["X-Request-ID"] in m]
+    assert len(lines) == 1
+    assert "outcome=answered" in lines[0]
+    assert "llm=950.3" in lines[0]
+    assert "total=960.1" in lines[0]
+
+
+def test_503_carries_timings_of_the_failed_stages(client, caplog):
+    error = RagUnavailable(
+        "llm", LLMError("quota", status=429), {"embed": 0.4, "llm": 60000.0}
+    )
+    _answer_with(error)
+
+    with caplog.at_level(logging.INFO, logger="ai_lab.api"):
+        r = client.post("/ask", json={"question": "salary kab aati hai?"})
+
+    assert r.status_code == 503
+    assert r.headers["Server-Timing"] == "embed;dur=0.4, llm;dur=60000.0"
+    line = next(m for m in caplog.messages if m.startswith("http "))
+    assert "outcome=unavailable:llm" in line
+    assert "llm=60000.0" in line
+
+
+def test_health_has_no_server_timing(client):
+    assert "Server-Timing" not in client.get("/health").headers

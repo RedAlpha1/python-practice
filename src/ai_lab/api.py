@@ -146,20 +146,37 @@ async def request_id_middleware(
     request: Request, call_next: Callable[[Request], Awaitable[Response]]
 ) -> Response:
     """Every request gets an id: in the response body (for /ask), in the
-    X-Request-ID header and in the log line. A user reports it, we grep it."""
+    X-Request-ID header and in the log line. A user reports it, we grep it.
+
+    One log line per request. /ask adds its outcome and stage timings (set on
+    request.state by the endpoint or the 503 handler), e.g.
+    http request_id=… POST /ask status=200 ms=962 outcome=answered
+    embed=0.4 search=7.9 llm=950.3 guard=0.3 total=960.1
+    """
     request.state.request_id = uuid.uuid4().hex
     start = time.perf_counter()
     response = await call_next(request)
     response.headers["X-Request-ID"] = request.state.request_id
+    state = request.state
+    outcome = getattr(state, "outcome", None)
+    timings: dict[str, float] = getattr(state, "timings_ms", {})
     logger.info(
-        "http request_id=%s %s %s status=%s ms=%.0f",
-        request.state.request_id,
+        "http request_id=%s %s %s status=%s ms=%.0f%s%s",
+        state.request_id,
         request.method,
         request.url.path,
         response.status_code,
         (time.perf_counter() - start) * 1000,
+        f" outcome={outcome}" if outcome else "",
+        "".join(f" {k}={v}" for k, v in timings.items()),
     )
     return response
+
+
+def _server_timing(timings: dict[str, float]) -> str:
+    """The Server-Timing header: browsers' dev tools draw it as a timeline, and
+    the load test reads per-stage numbers from it without access to our logs."""
+    return ", ".join(f"{k};dur={v}" for k, v in timings.items())
 
 
 def _retry_after(e: RagUnavailable) -> int:
@@ -173,13 +190,18 @@ def rag_unavailable_handler(request: Request, e: RagUnavailable) -> JSONResponse
     request_id = request.state.request_id
     # The cause (hostnames, API messages) goes to the log, never to the client.
     logger.warning("rag unavailable request_id=%s stage=%s: %s", request_id, e.stage, e)
+    request.state.outcome = f"unavailable:{e.stage}"
+    request.state.timings_ms = e.timings_ms
+    headers = {"Retry-After": str(_retry_after(e))}
+    if e.timings_ms:
+        headers["Server-Timing"] = _server_timing(e.timings_ms)
     return JSONResponse(
         status_code=503,
         content=ErrorResponse(
             detail="Service temporarily unavailable, please retry.",
             request_id=request_id,
         ).model_dump(),
-        headers={"Retry-After": str(_retry_after(e))},
+        headers=headers,
     )
 
 
@@ -207,15 +229,15 @@ def _to_response(result: RagResult, request_id: str) -> AskResponse:
 def ask(
     body: AskRequest,
     request: Request,
+    response: Response,
     answer_fn: Annotated[AnswerFn, Depends(get_answer)],
 ) -> AskResponse:
     result = answer_fn(body.question, category=body.category)
-    logger.info(
-        "ask request_id=%s outcome=%s category=%s",
-        request.state.request_id,
-        result.outcome,
-        body.category,
-    )
+    # Picked up by request_id_middleware for its one log line.
+    request.state.outcome = result.outcome
+    request.state.timings_ms = result.timings_ms
+    if result.timings_ms:
+        response.headers["Server-Timing"] = _server_timing(result.timings_ms)
     return _to_response(result, request.state.request_id)
 
 

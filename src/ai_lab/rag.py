@@ -16,8 +16,10 @@ import hashlib
 import json
 import logging
 import re
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+import time
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 import psycopg
@@ -293,17 +295,56 @@ class RagResult:
     # The model's answer when a check threw it away (fallback:citations,
     # fallback:unsafe_output): never shown, kept for logs and evals.
     rejected: RagAnswer | None = None
+    # Milliseconds per stage that ran ("embed", "search", "llm", "guard") and
+    # "total". A stage that didn't run is absent: refused:low_score has no llm.
+    timings_ms: dict[str, float] = field(default_factory=dict)
 
 
 class RagUnavailable(Exception):
     """A dependency failed, not the content: retry later (HTTP 503).
 
     `stage` says which one; the original error is kept as __cause__.
+    `timings_ms` has the stages up to and including the failed one, so a 503
+    log shows where the time went (e.g. 60 s of llm retries).
     """
 
-    def __init__(self, stage: Stage, error: Exception):
+    def __init__(
+        self, stage: Stage, error: Exception, timings_ms: dict[str, float] | None = None
+    ):
         super().__init__(f"{stage} failed: {error}")
         self.stage: Stage = stage
+        self.timings_ms: dict[str, float] = timings_ms or {}
+
+
+class Stages:
+    """Wall-clock milliseconds per stage of one answer() call.
+
+        stages = Stages()
+        with stages("embed"):
+            ...
+        stages.done()  # {"embed": 1.2, "total": 1.3}
+
+    A stage's time is recorded even when it raises, so failures are timed too.
+    """
+
+    def __init__(self) -> None:
+        self._start = time.perf_counter()
+        self.ms: dict[str, float] = {}
+
+    @contextmanager
+    def __call__(self, name: str) -> Iterator[None]:
+        t = time.perf_counter()
+        try:
+            yield
+        finally:
+            self.ms[name] = _ms(time.perf_counter() - t)
+
+    def done(self) -> dict[str, float]:
+        return {**self.ms, "total": _ms(time.perf_counter() - self._start)}
+
+
+def _ms(seconds: float) -> float:
+    return round(seconds * 1000, 1)
 
 
 def _search_db(vec: list[float], k: int, category: str | None) -> list[PgHit]:
@@ -343,12 +384,13 @@ def _done(
     answer: RagAnswer,
     outcome: Outcome,
     sources: tuple[Source, ...],
+    stages: Stages,
     rejected: RagAnswer | None = None,
 ) -> RagResult:
     # Answers and refusals are normal; only fallbacks are worth a warning.
     log = logger.info if outcome.startswith(("answered", "refused")) else logger.warning
     log("rag outcome=%s citations=%s", outcome, list(answer.citations))
-    return RagResult(answer, outcome, sources, rejected)
+    return RagResult(answer, outcome, sources, rejected, stages.done())
 
 
 def _unsafe(answer: RagAnswer, sources: Sequence[Source]) -> list[str]:
@@ -367,7 +409,13 @@ def apply_guard(result: RagResult) -> RagResult:
     violations = _unsafe(result.answer, result.sources)
     if not violations:
         return result
-    return RagResult(FALLBACK, "fallback:unsafe_output", result.sources, result.answer)
+    return RagResult(
+        FALLBACK,
+        "fallback:unsafe_output",
+        result.sources,
+        result.answer,
+        result.timings_ms,
+    )
 
 
 def answer(
@@ -395,18 +443,21 @@ def answer(
 
     embed_fn / search_fn / ask_fn are swappable for tests.
     """
+    stages = Stages()
     try:
-        [vec] = embed_fn([question], kind="query")
+        with stages("embed"):
+            [vec] = embed_fn([question], kind="query")
     except LLMError as e:
         logger.warning("rag unavailable stage=embed status=%s: %s", e.status, e)
-        raise RagUnavailable("embed", e) from e
+        raise RagUnavailable("embed", e, stages.done()) from e
     try:
-        hits = search_fn(vec, k, category)
+        with stages("search"):
+            hits = search_fn(vec, k, category)
     # PoolTimeout (every pooled connection busy) subclasses psycopg.Error today;
     # named anyway so the 503 doesn't depend on that, and a test pins it.
     except (PoolTimeout, psycopg.Error) as e:
         logger.warning("rag unavailable stage=search: %r", e)
-        raise RagUnavailable("search", e) from e
+        raise RagUnavailable("search", e, stages.done()) from e
 
     sources = _sources(hits)
     ids = [s.faq_id for s in sources]
@@ -414,7 +465,7 @@ def answer(
     logger.info("rag retrieved ids=%s scores=%s category=%s", ids, scores, category)
 
     if not sources:
-        return _done(FALLBACK, "fallback:no_sources", sources)
+        return _done(FALLBACK, "fallback:no_sources", sources, stages)
 
     # max(), not sources[0]: search_pg sorts best-first today, but an HNSW scan
     # with iterative_scan = relaxed_order can return rows slightly out of order
@@ -425,36 +476,49 @@ def answer(
     if top < SCORE_THRESHOLD:
         logger.info("rag low score top=%.4f threshold=%s", top, SCORE_THRESHOLD)
         # FALLBACK already ends with SUPPORT_LINE: no with_support_line() needed.
-        return _done(FALLBACK, "refused:low_score", sources)
+        return _done(FALLBACK, "refused:low_score", sources, stages)
 
     p = build_rag_prompt(question, sources)
     try:
-        with call_context(
-            feature="rag",
-            prompt_version=PROMPT_VERSION,
-            retrieved=ids,
-            scores=scores,
+        # Includes retry_llm's waits: a 429 backoff is time the user waits too.
+        with (
+            stages("llm"),
+            call_context(
+                feature="rag",
+                prompt_version=PROMPT_VERSION,
+                retrieved=ids,
+                scores=scores,
+            ),
         ):
             result, _ = ask_fn(p.prompt, RagAnswer, system=p.system)
     except StructuredOutputError as e:
         logger.warning("rag bad output: %s", e)
-        return _done(FALLBACK, "fallback:bad_output", sources)
+        return _done(FALLBACK, "fallback:bad_output", sources, stages)
     except LLMError as e:
         logger.warning("rag unavailable stage=llm status=%s: %s", e.status, e)
-        raise RagUnavailable("llm", e) from e
+        raise RagUnavailable("llm", e, stages.done()) from e
 
+    with stages("guard"):
+        outcome, shown, rejected = _check(result, ids, sources)
+    return _done(shown, outcome, sources, stages, rejected=rejected)
+
+
+def _check(
+    result: RagAnswer, ids: list[str], sources: Sequence[Source]
+) -> tuple[Outcome, RagAnswer, RagAnswer | None]:
+    """The checks after the LLM: (outcome, answer to show, rejected answer)."""
     try:
         checked = check_citations(result, ids)
     except CitationError as e:
         logger.warning("rag citations rejected: %s", e)
-        return _done(FALLBACK, "fallback:citations", sources, rejected=result)
+        return "fallback:citations", FALLBACK, result
 
     # Last check, on the reply itself: a poisoned source can make the model
     # repeat a fake number or a fee as a "fact", which no prompt rule stops.
     violations = _unsafe(checked, sources)
     if violations:
         logger.warning("rag unsafe output: %s", violations)
-        return _done(FALLBACK, "fallback:unsafe_output", sources, rejected=checked)
+        return "fallback:unsafe_output", FALLBACK, checked
 
     outcome: Outcome = "answered" if checked.answerable else "refused"
-    return _done(with_support_line(checked), outcome, sources)
+    return outcome, with_support_line(checked), None
