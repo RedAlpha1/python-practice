@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 import psycopg
+from psycopg_pool import ConnectionPool, PoolTimeout
 from pydantic import BaseModel, ConfigDict, Field
 
 from ai_lab.db import connect
@@ -306,8 +307,24 @@ class RagUnavailable(Exception):
 
 
 def _search_db(vec: list[float], k: int, category: str | None) -> list[PgHit]:
+    """One new connection per call: fine for scripts and evals, not for the API."""
     with connect() as conn:
         return search_pg(conn, vec, k=k, category=category)
+
+
+def pooled_search(pool: ConnectionPool) -> SearchFn:
+    """A search_fn for answer() that borrows a connection from `pool`.
+
+    The connection goes back as soon as search_pg returns, before the LLM call:
+    holding it for the seconds Gemini takes would need a pool many times bigger.
+    No free connection within the pool's timeout raises PoolTimeout.
+    """
+
+    def search(vec: list[float], k: int, category: str | None) -> list[PgHit]:
+        with pool.connection() as conn:
+            return search_pg(conn, vec, k=k, category=category)
+
+    return search
 
 
 def _sources(hits: list[PgHit]) -> tuple[Source, ...]:
@@ -385,8 +402,10 @@ def answer(
         raise RagUnavailable("embed", e) from e
     try:
         hits = search_fn(vec, k, category)
-    except psycopg.Error as e:
-        logger.warning("rag unavailable stage=search: %s", e)
+    # PoolTimeout (every pooled connection busy) subclasses psycopg.Error today;
+    # named anyway so the 503 doesn't depend on that, and a test pins it.
+    except (PoolTimeout, psycopg.Error) as e:
+        logger.warning("rag unavailable stage=search: %r", e)
         raise RagUnavailable("search", e) from e
 
     sources = _sources(hits)

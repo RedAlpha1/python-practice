@@ -17,16 +17,19 @@ import logging
 import math
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
+from functools import partial
 from typing import Annotated, Literal
 
 import psycopg
 from fastapi import Depends, FastAPI, Request, Response
 from fastapi.responses import JSONResponse
+from psycopg_pool import ConnectionPool
 from pydantic import BaseModel, ConfigDict, StringConstraints
 
-from ai_lab.db import connect
-from ai_lab.rag import RagResult, RagUnavailable, answer
+from ai_lab.db import make_pool
+from ai_lab.rag import RagResult, RagUnavailable, answer, pooled_search
 
 logger = logging.getLogger(__name__)
 
@@ -89,22 +92,53 @@ AnswerFn = Callable[..., RagResult]
 DbCheck = Callable[[], None]
 
 
-def get_answer() -> AnswerFn:
-    return answer
+def get_pool(request: Request) -> ConnectionPool:
+    """The process's one pool, made by lifespan() at startup."""
+    return request.app.state.pool
 
 
-def _select_1() -> None:
-    with connect(connect_timeout=HEALTH_DB_TIMEOUT_S) as conn:
-        conn.execute("SELECT 1")
+def get_answer(pool: Annotated[ConnectionPool, Depends(get_pool)]) -> AnswerFn:
+    return partial(answer, search_fn=pooled_search(pool))
 
 
-def get_db_check() -> DbCheck:
-    return _select_1
+def get_db_check(pool: Annotated[ConnectionPool, Depends(get_pool)]) -> DbCheck:
+    def select_1() -> None:
+        # Through the pool, not a fresh connection: it checks the path /ask
+        # uses. Short timeout, so a busy pool can't make /health hang.
+        with pool.connection(timeout=HEALTH_DB_TIMEOUT_S) as conn:
+            conn.execute("SELECT 1")
+
+    return select_1
 
 
 # --- app -----------------------------------------------------------------------------
 
-app = FastAPI(title="ai-lab FAQ assistant", version="0.1.0")
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    """Runs once per process: before the first request, and at shutdown.
+
+    open() doesn't wait for Postgres, so the service starts even when the DB is
+    down; /health and /ask return 503 until it's back. close() at shutdown
+    returns every connection, instead of leaving them for Postgres to time out.
+    """
+    pool = make_pool()
+    pool.open()
+    app.state.pool = pool
+    logger.info(
+        "pool open min=%s max=%s timeout=%ss",
+        pool.min_size,
+        pool.max_size,
+        pool.timeout,
+    )
+    try:
+        yield
+    finally:
+        pool.close()
+        logger.info("pool closed")
+
+
+app = FastAPI(title="ai-lab FAQ assistant", version="0.1.0", lifespan=lifespan)
 
 
 @app.middleware("http")

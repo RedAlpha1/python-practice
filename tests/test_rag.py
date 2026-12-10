@@ -4,6 +4,7 @@ import re
 
 import psycopg
 import pytest
+from psycopg_pool import PoolTimeout
 from pydantic import ValidationError
 
 from ai_lab.faq import load_faqs
@@ -421,6 +422,12 @@ def test_content_failures_return_fallback_with_their_outcome(ask, outcome):
             "search",
             psycopg.OperationalError,
             id="db-down",
+        ),
+        pytest.param(
+            {"search": raising(PoolTimeout("couldn't get a connection after 5 sec"))},
+            "search",
+            PoolTimeout,
+            id="pool-exhausted",
         ),
         pytest.param(
             {"ask": Calls(error=LLMError("high demand", status=503))},

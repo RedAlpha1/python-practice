@@ -5,6 +5,7 @@ from typing import LiteralString, cast
 
 import psycopg
 from pgvector.psycopg import register_vector
+from psycopg_pool import ConnectionPool
 
 from ai_lab.config import get_settings
 
@@ -25,6 +26,46 @@ def connect(*, connect_timeout: int | None = None) -> psycopg.Connection:
     )
     register_vector(conn)
     return conn
+
+
+# Pool sizing for the API (Document/api.md, "Connection pool", has the reasoning).
+# A connection is held only for the vector search (~ms), never across the
+# Gemini call, so a few connections serve many concurrent requests.
+POOL_MIN_SIZE = 2  # kept open even when idle: the first requests skip the handshake
+POOL_MAX_SIZE = 10  # x workers must stay under Postgres max_connections (100)
+POOL_TIMEOUT_S = 5.0  # wait this long for a free connection, then PoolTimeout -> 503
+# Each new connection's own handshake; without it a host that drops packets
+# blocks a pool worker forever.
+POOL_CONNECT_TIMEOUT_S = 5
+
+
+def make_pool(
+    *,
+    min_size: int = POOL_MIN_SIZE,
+    max_size: int = POOL_MAX_SIZE,
+    timeout: float = POOL_TIMEOUT_S,
+) -> ConnectionPool:
+    """A connection pool to DATABASE_URL, every connection ready for vectors.
+
+    Created closed: the caller opens it (pool.open()) and closes it, once per
+    process. Opening doesn't wait for Postgres, so the API can start while the
+    DB is down and report it on /health instead of crashing at startup.
+
+    configure: register_vector on each new connection, as connect() does.
+    check: a quick ping when a connection is handed out, so one killed by a
+    Postgres restart is replaced instead of failing the request.
+    """
+    return ConnectionPool(
+        get_settings().database_url.get_secret_value(),
+        min_size=min_size,
+        max_size=max_size,
+        timeout=timeout,
+        kwargs={"connect_timeout": POOL_CONNECT_TIMEOUT_S},
+        configure=register_vector,
+        check=ConnectionPool.check_connection,
+        open=False,
+        name="ai_lab",
+    )
 
 
 MIGRATIONS_DIR = Path("sql")
