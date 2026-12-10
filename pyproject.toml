@@ -13,6 +13,7 @@ dependencies = [
     "google-genai>=2.31.0",
     "numpy>=2.5.5",
     "pgvector>=0.5.1",
+    "psycopg-pool>=3.3.4",
     "psycopg[binary]>=3.3.9",
     "pydantic>=2.14.1",
     "pydantic-settings>=2.16.0",
