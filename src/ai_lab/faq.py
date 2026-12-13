@@ -18,7 +18,12 @@ class Faq(BaseModel):
 
     @property
     def text(self) -> str:
-        """What gets embedded. Changing it changes every cache key and vector."""
+        """What gets embedded. Changing it changes every cache key and vector.
+
+        Also stored as faq_chunks.content, and rag.Source.from_hit splits it back
+        at the first newline: the question must stay one line, and a format
+        change here must change from_hit too.
+        """
         return f"{self.question}\n{self.answer}"
 
 

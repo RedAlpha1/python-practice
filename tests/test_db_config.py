@@ -27,12 +27,19 @@ def test_connect_uses_settings_url_and_registers_vector(monkeypatch):
     monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@h/d")
     get_settings.cache_clear()
     seen: dict = {}
-    monkeypatch.setattr(db.psycopg, "connect", lambda url: seen.setdefault("url", url))
+
+    def fake_connect(url, connect_timeout=None):
+        seen["timeout"] = connect_timeout
+        return seen.setdefault("url", url)
+
+    monkeypatch.setattr(db.psycopg, "connect", fake_connect)
     monkeypatch.setattr(
         db, "register_vector", lambda conn: seen.setdefault("reg", conn)
     )
 
     conn = db.connect()
 
-    assert seen == {"url": "postgresql://u:p@h/d", "reg": conn}
+    assert seen == {"url": "postgresql://u:p@h/d", "reg": conn, "timeout": None}
+    db.connect(connect_timeout=2)
+    assert seen["timeout"] == 2
     get_settings.cache_clear()
