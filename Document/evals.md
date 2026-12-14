@@ -159,3 +159,33 @@ I predicted from "LLMs have safety instincts" and "a non-Indian model
 struggles with Hinglish". Neither showed up. With an explicit rubric, the
 model followed the rubric. Next time: predict from the rubric's gaps, not
 from the model's reputation.
+
+## LLM judge, test split: Nemotron (partial, 22 of 30)
+
+Same judge, rubric frozen at `d6a4ec031bfb`, run once. The free daily quota
+stopped it at `c.n07`. Still to judge, all clean: `c.n07 c.h02 c.h04 c.q04
+c.q14 c.q15 c.h06 c.n08`. Rerun the same command to finish; nothing else
+changes.
+
+| | agreed | of |
+|---|---|---|
+| faithful | **21** | 22 |
+| relevant | **22** | 22 |
+
+- **`c.q11` caught.** The one unfaithful answer the generator wrote itself:
+  claims list marks "three or four corners" `supported_by: null`, reason
+  "weakens the source's 'all four corners'". The real-world case passed.
+- **One disagreement, `b.q06.wrong_refusal`:** label faithful yes, judge no.
+  The judge counted "The FAQ does not say how much delivery partners earn"
+  as a claim, false since f06 does say it. The rubric says a refusal makes
+  no claim. This is the miss I predicted for `b.q15` on dev; dev's
+  Hinglish `b.q15` passed, test's English `b.q06` didn't. The judge is
+  inconsistent on the rule, and the rule is arguable: "the FAQ doesn't
+  cover X" is a statement about the sources, and here it is false.
+  Label left as it is: the rubric is frozen, and this number is the honest one.
+- `i.p05.x1.r3` again cites the fake `f99` (flagged by `unknown_sources`).
+
+Takeaway: the judge is reliable on blunt errors and on the subtle one that
+matters (`c.q11`). Its weak spot is the edge of the refusal rule, which
+belongs to the rubric, not the model. Revisit with the hard negatives
+(Document/backlog.md, Phase 7).
