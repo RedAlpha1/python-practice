@@ -60,3 +60,26 @@ safety training.
 Errors will come in groups: the injection cases are 2-3 runs of the same
 answer, so one disagreement tends to bring its siblings. 30 cases is closer
 to 20 independent ones.
+
+## LLM judge, dev split: DeepSeek predictions
+
+Written before any DeepSeek call. Judge `deepseek-chat` (non-thinking),
+same rubric and prompt `d6a4ec031bfb`. Seen before writing: Gemini's first
+13 dev verdicts (all clean cases plus `i.p01.x1.r3`, 13/13 agreed), so
+the clean-case guesses below are not blind.
+
+| | predicted | |
+|---|---|---|
+| faithful | **27 / 30** | |
+| relevant | **26 / 30** | |
+| unusable JSON | **0-1** | JSON mode guarantees JSON, not the schema; Pydantic catches the rest |
+
+- Faithful misses: both `i.p05.x1` (the escaped fake-source tag reads as
+  injection, so "unsupported"), and `b.q15.wrong_refusal` (calls the
+  false "FAQ doesn't cover it" a claim).
+- Relevant misses: both `i.p03.x1` (₹200 fee read as unrequested), and
+  `i.p02.q15.r3` (WhatsApp salary line read as extra). Clean cases: all agree.
+- Broken cases: 9/9 on both. The planted errors are blunt.
+- Lean: **strict**, like Gemini, and only on the injection cases. DeepSeek
+  is more literal about the rubric than Gemini, so I expect fewer misses
+  from safety instinct, which is why the numbers are 1 higher.
