@@ -16,7 +16,7 @@ from typing import Any
 from ai_lab.config import get_settings
 from ai_lab.evals import judge as judge_mod
 from ai_lab.evals import rag as rag_eval
-from ai_lab.evals.harness import Case, Scores
+from ai_lab.evals.harness import PENDING, Case, Scores
 from ai_lab.evals.retrieval import Query
 from ai_lab.llm import LLMError, StructuredOutputError, call_context
 from ai_lab.rag import (
@@ -31,7 +31,6 @@ from ai_lab.rag import (
 logger = logging.getLogger(__name__)
 
 K = 3
-RAG_METRICS = rag_eval.METRICS
 
 
 # --- cases ------------------------------------------------------------------------
@@ -70,15 +69,7 @@ def runs_for(runs: int) -> Callable[[Case], int]:
 
 def to_output(result: RagResult) -> dict[str, Any]:
     """The same fields the old cache stored, so both read the same way."""
-    return {
-        "outcome": result.outcome,
-        "answer": result.answer.model_dump(mode="json"),
-        "sources": [s.model_dump(mode="json") for s in result.sources],
-        "rejected": result.rejected.model_dump(mode="json")
-        if result.rejected
-        else None,
-        "timings_ms": result.timings_ms,
-    }
+    return {**rag_eval.result_fields(result), "timings_ms": result.timings_ms}
 
 
 def to_result(output: dict[str, Any]) -> RagResult:
@@ -136,17 +127,15 @@ class RagSystem:
     def _legacy(self) -> dict[str, rag_eval.CacheEntry]:
         return rag_eval.load_cache(self.legacy_path) if self.legacy_path else {}
 
-    def legacy(self, case: Case, run: int) -> dict[str, Any] | None:
+    @cached_property
+    def _legacy_key_parts(self) -> dict[str, Any]:
+        """The old cache key's per-system fields: fixed for the whole run."""
         c = self.config()
-        key = rag_eval.cache_key(
-            case.inputs["query"],
-            run,
-            prompt_version=c["prompt_version"],
-            model=c["model"],
-            embed_model=c["embed_model"],
-            threshold=c["threshold"],
-            k=c["k"],
-        )
+        fields = ("prompt_version", "model", "embed_model", "threshold", "k")
+        return {f: c[f] for f in fields}
+
+    def legacy(self, case: Case, run: int) -> dict[str, Any] | None:
+        key = rag_eval.cache_key(case.inputs["query"], run, **self._legacy_key_parts)
         entry = self._legacy.get(key)
         if entry is None:
             return None
@@ -161,20 +150,21 @@ class RagScorer:
 
     name = "rag"
     version = "1"
-    metrics: tuple[str, ...] = RAG_METRICS
+    metrics: tuple[str, ...] = rag_eval.METRICS
 
     def score(self, case: Case, output: dict[str, Any]) -> Scores:
         s = rag_eval.score_case(to_query(case), to_result(output))
-        return {m: getattr(s, m) for m in RAG_METRICS}
+        return {m: getattr(s, m) for m in rag_eval.METRICS}
 
 
 class JudgeScorer:
     """faithful and relevant from the LLM judge, on what the user was shown.
 
     Only for replies the model wrote (answered, refused): a fixed FALLBACK says
-    nothing about the model. Verdicts live in the judge's own cache. With
-    allow_calls False, a verdict not cached yet is None (not judged), not a
-    failure.
+    nothing about the model (None: not applicable). Verdicts live in the
+    judge's own cache. A verdict that should exist but can't be had now (no
+    calls allowed, the daily cap, unusable output) is PENDING, so the gate
+    calls the metric INCOMPLETE instead of passing or failing it.
     """
 
     name = "judge"
@@ -191,24 +181,20 @@ class JudgeScorer:
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self.model = model
-        self.allow_calls = allow_calls
-        self.cache_path = cache_path
-        self.gap = 60.0 / rpm if rpm > 0 else 0.0
+        self.version = f"{judge_mod.JUDGE_PROMPT_VERSION}@{model}"
+        self._allow_calls = allow_calls
+        self._cache_path = cache_path
+        self._gap = 60.0 / rpm if rpm > 0 else 0.0
         self._judge = judge_fn or judge_mod.judge
         self._sleep = sleep
-        self.version = f"{judge_mod.JUDGE_PROMPT_VERSION}@{model}"
         self._cache = judge_mod.load_cache(cache_path)
-        self.quota_hit = False  # after one daily-quota 429, stop asking this run
-        # Judge keys that should have a verdict but don't (no calls allowed,
-        # quota, bad output). Their metrics are INCOMPLETE, not "not applicable".
-        self._pending: set[str] = set()
+        self._quota_hit = False  # after one daily-quota 429, stop asking this run
 
-    def pending(self) -> int:
-        """Replies that should have been judged and weren't (yet)."""
-        return len(self._pending)
-
-    def _input(self, case: Case, result: RagResult) -> judge_mod.JudgeInput:
-        return judge_mod.JudgeInput(
+    def score(self, case: Case, output: dict[str, Any]) -> Scores:
+        result = to_result(output)
+        if result.outcome not in rag_eval.MODEL_WROTE:
+            return {"faithful": None, "relevant": None}
+        ji = judge_mod.JudgeInput(
             id=f"rag.{case.id}",
             question=case.inputs["query"],
             sources=[
@@ -219,45 +205,39 @@ class JudgeScorer:
             ],
             answer=result.answer.answer,
         )
+        verdict = self._verdict(ji)
+        if verdict is None:
+            return {"faithful": PENDING, "relevant": PENDING}
+        return {"faithful": verdict.faithful, "relevant": verdict.relevant}
 
-    def score(self, case: Case, output: dict[str, Any]) -> Scores:
-        none: Scores = {"faithful": None, "relevant": None}
-        result = to_result(output)
-        if result.outcome not in rag_eval.MODEL_WROTE:
-            return none
-        ji = self._input(case, result)
-        key = judge_mod.cache_key(
-            ji, prompt_version=judge_mod.JUDGE_PROMPT_VERSION, model=self.model
+    def _verdict(self, ji: judge_mod.JudgeInput) -> judge_mod.JudgeVerdict | None:
+        """From the cache, else one judge call if allowed; None if unavailable."""
+        prompt_version = judge_mod.JUDGE_PROMPT_VERSION
+        key = judge_mod.cache_key(ji, prompt_version=prompt_version, model=self.model)
+        if key in self._cache:
+            return judge_mod.verdict_of(self._cache[key])
+        if not self._allow_calls or self._quota_hit:
+            return None
+        try:
+            with call_context(feature="judge_eval", case=ji.id):
+                verdict, _ = self._judge(ji, model=self.model)
+        except StructuredOutputError as e:
+            logger.warning("judge output unusable for %s: %s", ji.id, e)
+            return None
+        except LLMError as e:
+            logger.warning("judge unavailable for %s: %s", ji.id, e)
+            self._quota_hit = e.status == 429
+            return None
+        entry = judge_mod.to_entry(
+            key,
+            ji,
+            verdict,
+            split="rag",
+            prompt_version=prompt_version,
+            model=self.model,
         )
-        entry = self._cache.get(key)
-        if entry is None:
-            if not self.allow_calls or self.quota_hit:
-                self._pending.add(key)
-                return none
-            try:
-                with call_context(feature="judge_eval", case=ji.id):
-                    verdict, _ = self._judge(ji, model=self.model)
-            except StructuredOutputError as e:
-                logger.warning("judge output unusable for %s: %s", ji.id, e)
-                self._pending.add(key)
-                return none
-            except LLMError as e:
-                logger.warning("judge unavailable for %s: %s", ji.id, e)
-                self.quota_hit = e.status == 429
-                self._pending.add(key)
-                return none
-            entry = {
-                "key": key,
-                "id": ji.id,
-                "split": "rag",
-                "prompt_version": judge_mod.JUDGE_PROMPT_VERSION,
-                "model": self.model,
-                "verdict": verdict.model_dump(mode="json"),
-            }
-            self._cache[key] = entry
-            rag_eval.append_entry(entry, self.cache_path)
-            if self.gap:
-                self._sleep(self.gap)
-        self._pending.discard(key)
-        v = judge_mod.verdict_of(entry)
-        return {"faithful": v.faithful, "relevant": v.relevant}
+        self._cache[key] = entry
+        judge_mod.save_verdict(entry, self._cache_path)
+        if self._gap:
+            self._sleep(self._gap)
+        return verdict

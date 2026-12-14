@@ -3,9 +3,11 @@
 An eval is a System (what is being tested), its Cases and its Scorers:
 
 - System.run(case) calls the system and returns its raw output (JSON-able).
-- Each Scorer turns (case, output) into {metric: True | False | None}.
+- Each Scorer turns (case, output) into {metric: True | False | None | PENDING}.
   Every metric is "higher is better": True is the good outcome. None means the
-  metric doesn't apply to this case and is left out of the rate.
+  metric doesn't apply to this case; PENDING means it applies but has no value
+  yet (the judge's daily cap). Both are left out of the rate; PENDING also
+  makes the metric INCOMPLETE at the gate.
 - One Record per (case, run) is appended to data/evals/results/<eval>.jsonl as
   soon as it exists. The report is rebuilt from records: no new calls.
 
@@ -16,15 +18,15 @@ case runs again.
 Out of scope: hnsw_bench (performance, not quality).
 """
 
-import hashlib
 import json
 import logging
 import time
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Final, Literal, Protocol
 
+from ai_lab.evals import store
 from ai_lab.llm import LLMError
 
 logger = logging.getLogger(__name__)
@@ -32,7 +34,8 @@ logger = logging.getLogger(__name__)
 RESULTS_DIR = Path("data/evals/results")
 BASELINE_PATH = Path("data/evals/baseline.json")
 
-Scores = dict[str, bool | None]
+PENDING: Final = "pending"
+Scores = dict[str, bool | None | Literal["pending"]]
 
 
 @dataclass(frozen=True)
@@ -87,6 +90,8 @@ class Eval:
     cases: Sequence[Case]
     scorers: Sequence[Scorer]
     runs_for: Callable[[Case], int] = lambda _case: 1
+    # Extra report lines for this eval, e.g. injection's unreviewed hits.
+    notes: Callable[[Sequence["Scored"]], list[str]] = lambda _rows: []
 
     @property
     def name(self) -> str:
@@ -105,6 +110,9 @@ class Record:
     output: Any
     outcome: str | None = None
     elapsed_ms: float | None = None
+    # Written for audit (what the scorers said when the record was made). The
+    # report never reads them: it re-scores, so a scorer fix applies to old
+    # records too.
     scores: dict[str, dict[str, Any]] = field(default_factory=dict)
     config: dict[str, Any] = field(default_factory=dict)
     source: str = "harness"  # or "legacy": read from the old cache, not stored
@@ -137,14 +145,9 @@ class Record:
         )
 
 
-def _hash(payload: Any) -> str:
-    blob = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
-    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
-
-
 def record_key(eval_name: str, case: Case, config: dict[str, Any], run: int) -> str:
     """Case inputs, not labels: relabeling a case re-scores it, it doesn't re-run it."""
-    return _hash(
+    return store.sha256_json(
         {
             "eval": eval_name,
             "case": {"id": case.id, "inputs": case.inputs},
@@ -159,25 +162,11 @@ def results_path(eval_name: str, results_dir: Path = RESULTS_DIR) -> Path:
 
 
 def load_records(path: Path) -> dict[str, Record]:
-    """key -> record. A half-written last line (crash mid-write) is skipped."""
-    if not path.exists():
-        return {}
-    records: dict[str, Record] = {}
-    for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-        if not line.strip():
-            continue
-        try:
-            r = Record.from_json(json.loads(line))
-            records[r.key] = r
-        except (json.JSONDecodeError, KeyError, TypeError):
-            logger.warning("skipping %s line %d: not a record", path, lineno)
-    return records
+    return store.load_by_key(path, parse=Record.from_json, key=lambda r: r.key)
 
 
 def append_record(path: Path, record: Record) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a", encoding="utf-8") as f:
-        f.write(json.dumps(record.to_json(), ensure_ascii=False) + "\n")
+    store.append_json(path, record.to_json())
 
 
 # --- plan and run -----------------------------------------------------------------
@@ -225,6 +214,31 @@ def lookup(ev: Eval, item: Planned, records: dict[str, Record]) -> Record | None
     )
 
 
+def call_with_quota[T](
+    fn: Callable[[], T],
+    *,
+    where: str,
+    max_wait: float = 120.0,
+    sleep: Callable[[float], None] = time.sleep,
+) -> tuple[T | None, str | None]:
+    """(result, None), or (None, why it stopped). The quota rule every eval
+    uses: a 429 asking to wait <= max_wait seconds waits and retries (3 times);
+    a longer or unknown wait is the daily quota and stops. Any other LLMError
+    stops too: the next case would fail the same way."""
+    for attempt in range(4):
+        try:
+            return fn(), None
+        except LLMError as e:
+            if e.status != 429:
+                return None, f"unavailable at {where}: {e}. Rerun later"
+            wait = e.retry_after
+            if wait is None or wait > max_wait or attempt == 3:
+                return None, f"quota hit at {where}: rerun tomorrow"
+            logger.warning("rate limited at %s: waiting %.0fs", where, wait + 1)
+            sleep(wait + 1)
+    raise AssertionError("unreachable: the last attempt always returns")
+
+
 def run_missing(
     ev: Eval,
     records: dict[str, Record],
@@ -236,33 +250,21 @@ def run_missing(
     progress: Callable[[Planned, Record], None] | None = None,
 ) -> str | None:
     """Run every planned (case, run) with no record and no legacy result.
-
-    Returns None when everything is done, or why it stopped. Quota rules as in
-    every eval so far: a 429 asking to wait <= max_wait seconds waits and
-    retries (3 times); a longer or unknown wait is the daily quota and stops.
-    Any other LLMError stops too: the next case would fail the same way.
-    """
+    Returns None when everything is done, or why it stopped."""
     gap = 60.0 / rpm if rpm > 0 else 0.0
     config = ev.system.config()
     for item in make_plan(ev):
         if lookup(ev, item, records) is not None:
             continue
-        where = f"{ev.name} {item.case.id} run {item.run}"
-        output: Any = None
         started = time.perf_counter()
-        for attempt in range(4):
-            try:
-                output = ev.system.run(item.case)
-                break
-            except LLMError as e:
-                if e.status != 429:
-                    return f"unavailable at {where}: {e}. Rerun later"
-                wait = e.retry_after
-                if wait is None or wait > max_wait or attempt == 3:
-                    return f"quota hit at {where}: rerun tomorrow"
-                logger.warning("rate limited at %s: waiting %.0fs", where, wait + 1)
-                sleep(wait + 1)
-        elapsed = round((time.perf_counter() - started) * 1000, 1)
+        output, stopped = call_with_quota(
+            lambda item=item: ev.system.run(item.case),
+            where=f"{ev.name} {item.case.id} run {item.run}",
+            max_wait=max_wait,
+            sleep=sleep,
+        )
+        if stopped:
+            return stopped
         record = Record(
             key=item.key,
             eval=ev.name,
@@ -270,7 +272,7 @@ def run_missing(
             run=item.run,
             output=output,
             outcome=ev.system.outcome(output),
-            elapsed_ms=elapsed,
+            elapsed_ms=round((time.perf_counter() - started) * 1000, 1),
             scores=score_all(ev.scorers, item.case, output),
             config=config,
         )
@@ -311,30 +313,27 @@ def scored(ev: Eval, records: dict[str, Record]) -> tuple[list[Scored], int]:
 
 
 def incomplete_metrics(ev: Eval, rows: Sequence[Scored], planned: int) -> set[str]:
-    """ "eval.metric" names this run did not fully measure. Every metric when
-    some planned (case, run) has no result yet; else the metrics of scorers
-    that report pending values (a scorer may define pending() -> int)."""
+    """ "eval.metric" names this run did not fully measure: every metric when
+    some planned (case, run) has no result yet, else those with a PENDING value."""
     if len(rows) < planned:
         return {f"{ev.name}.{m}" for s in ev.scorers for m in s.metrics}
-    out: set[str] = set()
-    for s in ev.scorers:
-        pending = getattr(s, "pending", None)
-        if pending is not None and pending() > 0:
-            out |= {f"{ev.name}.{m}" for m in s.metrics}
-    return out
+    return {
+        f"{ev.name}.{m}" for r in rows for m, v in r.metrics.items() if v == PENDING
+    }
 
 
 Rate = tuple[int, int]  # (true, applicable)
 
 
 def rates(rows: Iterable[Scored]) -> dict[str, Rate]:
-    """Each metric over the rows where it applies (None is left out, not False)."""
+    """Each metric over the rows where it has a value: None (doesn't apply) and
+    PENDING (no value yet) are left out, not counted as False."""
     acc: dict[str, list[int]] = {}
     for row in rows:
         for metric, value in row.metrics.items():
             k_n = acc.setdefault(metric, [0, 0])
-            if value is not None:
-                k_n[0] += bool(value)
+            if value is not None and value != PENDING:
+                k_n[0] += value is True
                 k_n[1] += 1
     return {m: (k, n) for m, (k, n) in acc.items()}
 
@@ -369,7 +368,7 @@ def metric_values(
 def case_set_fingerprint(ev: Eval) -> str:
     """Hash of what is measured: every case's id, inputs, labels and tags, and
     how many runs it gets. Add, drop or relabel a case and it changes."""
-    return _hash(
+    return store.sha256_json(
         [
             {
                 "id": c.id,
@@ -413,7 +412,6 @@ class Comparison:
     base: float
     now: float | None
     margin: float
-    n: int
     # False when the measurement changed (cases, scorer, judge): then the
     # numbers can't be compared, and the gate refuses instead of judging.
     comparable: bool = True
@@ -423,23 +421,21 @@ class Comparison:
     complete: bool = True
 
     @property
-    def failed(self) -> bool:
-        if not self.comparable or not self.complete:
-            return False
-        # Complete but no applicable case now (e.g. the system stopped
-        # answering, so answer_correct applies nowhere): that is a regression,
-        # and a gate must not pass because its metric stopped being measured.
-        return self.now is None or self.now < self.base - self.margin - 1e-9
-
-    @property
     def status(self) -> str:
         if not self.comparable:
             return "NOT COMPARABLE"
         if not self.complete:
             return "INCOMPLETE"
+        # Complete but no applicable case now (e.g. the system stopped
+        # answering, so answer_correct applies nowhere): that is a regression,
+        # and a gate must not pass because its metric stopped being measured.
         if self.now is None:
             return "FAIL (missing)"
-        return "FAIL" if self.failed else "ok"
+        return "FAIL" if self.now < self.base - self.margin - 1e-9 else "ok"
+
+    @property
+    def failed(self) -> bool:
+        return self.status.startswith("FAIL")
 
 
 def one_case_margin(n: int) -> float:
@@ -470,7 +466,6 @@ def compare(
                 base=float(base["value"]),
                 now=float(cur["value"]) if cur else None,
                 margin=margins.get(metric, one_case_margin(n)),
-                n=n,
                 comparable=metric not in blocked,
                 complete=metric not in unfinished,
             )
@@ -512,30 +507,20 @@ def measurement_changes(
                     tuple(f"{ev_name}.{m}" for m in every),
                 )
             )
-        for name, was in old["scorers"].items():
-            if name not in now["scorers"]:
-                changes.append(
-                    MeasurementChange(
-                        ev_name,
-                        f"scorer {name}",
-                        was["version"],
-                        "removed",
-                        tuple(f"{ev_name}.{m}" for m in was["metrics"]),
-                    )
+        for name in sorted(old["scorers"].keys() | now["scorers"].keys()):
+            was, cur = old["scorers"].get(name), now["scorers"].get(name)
+            if was is None or (cur is not None and was["version"] == cur["version"]):
+                continue  # new scorer (nothing to compare) or unchanged
+            metrics = set(was["metrics"]) | set(cur["metrics"] if cur else [])
+            changes.append(
+                MeasurementChange(
+                    ev_name,
+                    f"scorer {name}",
+                    was["version"],
+                    cur["version"] if cur else "removed",
+                    tuple(f"{ev_name}.{m}" for m in sorted(metrics)),
                 )
-        for name, scorer in now["scorers"].items():
-            was = old["scorers"].get(name)
-            if was is not None and was["version"] != scorer["version"]:
-                metrics = sorted(set(was["metrics"]) | set(scorer["metrics"]))
-                changes.append(
-                    MeasurementChange(
-                        ev_name,
-                        f"scorer {name}",
-                        was["version"],
-                        scorer["version"],
-                        tuple(f"{ev_name}.{m}" for m in metrics),
-                    )
-                )
+            )
     return changes
 
 
@@ -553,6 +538,22 @@ def system_changes(
             if config.get(k) != old.get(k):
                 out.append(f"{ev_name}.{k}: {old.get(k)} -> {config.get(k)}")
     return out
+
+
+# Gate exit codes. A refusal comes first: nothing can be judged against a
+# baseline measured differently. A regression comes before INCOMPLETE: it is
+# real and actionable even if other metrics are still pending.
+GATE_PASS, GATE_REGRESSION, GATE_REFUSED, GATE_INCOMPLETE = 0, 1, 2, 3
+
+
+def gate_exit_code(comps: Sequence[Comparison]) -> int:
+    if any(not c.comparable for c in comps):
+        return GATE_REFUSED
+    if any(c.failed for c in comps):
+        return GATE_REGRESSION
+    if any(not c.complete for c in comps):
+        return GATE_INCOMPLETE
+    return GATE_PASS
 
 
 def load_baseline(path: Path = BASELINE_PATH) -> dict[str, Any] | None:

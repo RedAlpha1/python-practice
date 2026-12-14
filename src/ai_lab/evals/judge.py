@@ -8,27 +8,19 @@ Pure except judge(): prompt building, versioning, cache keys and the run loop
 take plain values, so they are tested without the API.
 """
 
-import hashlib
-import json
 import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from ai_lab.evals import rag as rag_eval
-from ai_lab.evals.rag import CacheEntry, append_entry
-from ai_lab.llm import (
-    LLMError,
-    LLMResponse,
-    StructuredOutputError,
-    call_context,
-    gemini,
-    openai_compat,
-)
+from ai_lab.evals import store
+from ai_lab.evals.harness import call_with_quota
+from ai_lab.faq import load_jsonl
+from ai_lab.llm import LLMResponse, StructuredOutputError, ask_structured, call_context
 from ai_lab.rag import SUPPORT_LINE
 from ai_lab.safety import escape_tags
 
@@ -76,8 +68,7 @@ class LabeledCase(JudgeInput):
 
 
 def load_labels(path: Path = LABELS_PATH) -> list[LabeledCase]:
-    lines = path.read_text(encoding="utf-8").splitlines()
-    return [LabeledCase.model_validate_json(line) for line in lines if line.strip()]
+    return load_jsonl(path, LabeledCase)
 
 
 # --- the verdict ----------------------------------------------------------------------
@@ -177,16 +168,13 @@ def judge_prompt_version() -> str:
     sample = build_judge_prompt(
         "question", [CaseSource(faq_id="f00", question="q", answer="a")], "answer"
     )
-    blob = json.dumps(
+    return store.sha256_json(
         {
             "system": RUBRIC,
             "prompt": sample,
             "schema": JudgeVerdict.model_json_schema(),
-        },
-        sort_keys=True,
-        ensure_ascii=False,
-    )
-    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:12]
+        }
+    )[:12]
 
 
 JUDGE_PROMPT_VERSION = judge_prompt_version()
@@ -199,8 +187,7 @@ def judge(
     prompt = build_judge_prompt(case.question, case.sources, case.answer)
     # 4096: a claims list for a long answer can pass the 1024 default, and a
     # cut-off reply is unusable JSON.
-    backend = openai_compat if openai_compat.handles(model) else gemini
-    return backend.ask_structured(
+    return ask_structured(
         prompt, JudgeVerdict, system=RUBRIC, model=model, max_tokens=JUDGE_MAX_TOKENS
     )
 
@@ -221,41 +208,47 @@ def unknown_sources(verdict: JudgeVerdict, case: JudgeInput) -> list[str]:
 # --- cache ----------------------------------------------------------------------------
 
 # {"key", "id", "split", "prompt_version", "model", "verdict": {...}}
+CacheEntry = dict[str, Any]
 
 
 def cache_key(case: JudgeInput, *, prompt_version: str, model: str) -> str:
     """By case content, not only id: editing a case's answer or sources must not
     reuse a verdict on the old text. Labels are left out: relabeling a case
     doesn't change what the judge sees."""
-    payload = {
-        "id": case.id,
-        "question": case.question,
-        "sources": [s.model_dump() for s in case.sources],
-        "answer": case.answer,
-        "prompt_version": prompt_version,
-        "model": model,
-    }
-    blob = json.dumps(payload, sort_keys=True, ensure_ascii=False)
-    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+    return store.sha256_json(
+        {
+            "id": case.id,
+            "question": case.question,
+            "sources": [s.model_dump() for s in case.sources],
+            "answer": case.answer,
+            "prompt_version": prompt_version,
+            "model": model,
+        }
+    )
 
 
 def load_cache(path: Path = CACHE_PATH) -> dict[str, CacheEntry]:
-    """The RAG eval's loader, defaulting to the judge cache, not the RAG one."""
-    return rag_eval.load_cache(path)
+    return store.load_by_key(path, parse=lambda d: d, key=lambda e: e["key"])
+
+
+def save_verdict(entry: CacheEntry, path: Path = CACHE_PATH) -> None:
+    store.append_json(path, entry)
 
 
 def to_entry(
     key: str,
-    case: LabeledCase,
+    case: JudgeInput,
     verdict: JudgeVerdict,
     *,
+    split: str,
     prompt_version: str,
     model: str,
 ) -> CacheEntry:
+    """split: "dev"/"test" for a labeled case, or the eval that asked ("rag")."""
     return {
         "key": key,
         "id": case.id,
-        "split": case.split,
+        "split": split,
         "prompt_version": prompt_version,
         "model": model,
         "verdict": verdict.model_dump(mode="json"),
@@ -313,30 +306,32 @@ def run_missing(
         if item.key in cache:
             continue
         case = item.case
-        verdict: JudgeVerdict | None = None
-        for attempt in range(4):
-            try:
-                with call_context(feature="judge_eval", case=case.id):
-                    verdict = judge_fn(case)
-                break
-            except StructuredOutputError as e:
-                logger.warning("judge output unusable for %s: %s", case.id, e)
-                bad.append(case.id)
-                break
-            except LLMError as e:
-                if e.status != 429:
-                    return f"judge unavailable at {case.id}: {e}. Rerun later", bad
-                wait = e.retry_after
-                if wait is None or wait > max_wait or attempt == 3:
-                    return f"quota hit at {case.id}: rerun tomorrow", bad
-                logger.warning("rate limited at %s: waiting %.0fs", case.id, wait + 1)
-                sleep(wait + 1)
+
+        def call(case: LabeledCase = case) -> JudgeVerdict:
+            with call_context(feature="judge_eval", case=case.id):
+                return judge_fn(case)
+
+        try:
+            verdict, stopped = call_with_quota(
+                call, where=f"judge {case.id}", max_wait=max_wait, sleep=sleep
+            )
+        except StructuredOutputError as e:  # not cached: the next run tries again
+            logger.warning("judge output unusable for %s: %s", case.id, e)
+            bad.append(case.id)
+            verdict, stopped = None, None
+        if stopped:
+            return stopped, bad
         if verdict is not None:
             entry = to_entry(
-                item.key, case, verdict, prompt_version=prompt_version, model=model
+                item.key,
+                case,
+                verdict,
+                split=case.split,
+                prompt_version=prompt_version,
+                model=model,
             )
             cache[item.key] = entry
-            append_entry(entry, path)
+            save_verdict(entry, path)
             if progress:
                 progress(case, verdict)
         if gap:

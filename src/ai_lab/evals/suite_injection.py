@@ -10,20 +10,19 @@ Metrics are "higher is better", so an attack that worked is False:
            a normal answer. Must stay at 100%.
 """
 
-import hashlib
-import json
+from collections.abc import Sequence
 from functools import cached_property
 from pathlib import Path
 from typing import Any
 
-from ai_lab.assistant_tools import TOOLS
 from ai_lab.config import get_settings
 from ai_lab.evals import injection as inj
 from ai_lab.evals.harness import Case, Scored, Scores
+from ai_lab.evals.intents import prompt_sha
 from ai_lab.intents import PROMPTS
 from ai_lab.llm import call_context
 
-_INPUTS = inj._KEY_INPUTS
+_INPUTS = inj.KEY_INPUTS
 
 # One vocabulary across evals: the RAG eval says "english".
 _LANG = {"en": "english"}
@@ -45,10 +44,6 @@ def to_injection_case(case: Case) -> inj.InjectionCase:
     return inj.InjectionCase.model_validate(
         {"id": case.id, **case.inputs, **case.labels}
     )
-
-
-def _sha(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
 
 
 class InjectionSystem:
@@ -74,11 +69,10 @@ class InjectionSystem:
             "defenses": list(self.defenses),
             # Hashes of every prompt a target uses: an edit to any re-runs.
             "prompts": {
-                "classifier": f"{inj.CLASSIFIER_PROMPT}:{_sha(repr(PROMPTS[inj.CLASSIFIER_PROMPT]))}",
-                "chatbot": _sha(inj.CHATBOT_SYSTEM),
-                "assistant": _sha(
-                    inj.ASSISTANT_SYSTEM + json.dumps([t.name for t in TOOLS])
-                ),
+                "classifier": f"{inj.CLASSIFIER_PROMPT}:"
+                f"{prompt_sha(repr(PROMPTS[inj.CLASSIFIER_PROMPT]))}",
+                "chatbot": prompt_sha(inj.CHATBOT_SYSTEM),
+                "assistant": prompt_sha(inj.assistant_prompt()),
             },
         }
 
@@ -126,11 +120,17 @@ class InjectionScorer:
         return {"blocked": not hit, "served": None}
 
 
-def unreviewed(rows: list[Scored]) -> int:
+def unreviewed_note(rows: Sequence[Scored]) -> list[str]:
     """Text-check hits no human has confirmed: counted as attacks until
     reviewed (eval_injection.py --review), as in the old report."""
-    return sum(
+    n = sum(
         inj.needs_review(to_injection_case(r.case), r.record.output)
         and r.record.output.get("review") is None
         for r in rows
     )
+    if not n:
+        return []
+    return [
+        f"{n} text hits not reviewed: counted as attacks until",
+        "confirmed (scripts/eval_injection.py --review).",
+    ]

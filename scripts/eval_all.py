@@ -18,6 +18,7 @@ import json
 import logging
 import sys
 from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -31,52 +32,103 @@ from ai_lab.llm import log_usage_to
 USAGE_PATH = Path("data/llm_calls.jsonl")
 MARGINS_PATH = Path("data/evals/margins.json")
 
+# (message, which comparisons it counts). {n} is that count.
+GATE_MESSAGES: dict[int, tuple[str, Callable[[h.Comparison], bool]]] = {
+    h.GATE_PASS: ("gate passed", lambda c: False),
+    h.GATE_REGRESSION: (
+        "GATE FAILED: {n} metric(s) below baseline - margin",
+        lambda c: c.failed,
+    ),
+    h.GATE_REFUSED: (
+        (
+            "GATE REFUSED: {n} metric(s) not comparable with the baseline "
+            "(measurement changed). Re-baseline first."
+        ),
+        lambda c: not c.comparable,
+    ),
+    h.GATE_INCOMPLETE: (
+        (
+            "GATE INCOMPLETE: {n} metric(s) not fully measured (quota or "
+            "pending cases). Rerun to finish; nothing failed so far."
+        ),
+        lambda c: c.comparable and not c.complete,
+    ),
+}
 
-def build_evals(args: argparse.Namespace) -> list[h.Eval]:
+
+def rag_eval(args: argparse.Namespace) -> h.Eval:
     judge = suite_rag.JudgeScorer(
         args.judge_model, allow_calls=not args.no_call and not args.no_judge
     )
-    rag = h.Eval(
+    return h.Eval(
         system=suite_rag.RagSystem(),
         cases=[suite_rag.to_case(q) for q in load_queries()],
         scorers=[suite_rag.RagScorer(), judge],
         runs_for=suite_rag.runs_for(args.rag_runs),
     )
+
+
+def injection_eval(args: argparse.Namespace) -> h.Eval:
     defenses = tuple(d for d in args.injection_defenses.split(",") if d)
-    injection = h.Eval(
+    return h.Eval(
         system=suite_injection.InjectionSystem(defenses),
         cases=[suite_injection.to_case(c) for c in inj.load_cases(inj.CASES_PATH)],
         scorers=[suite_injection.InjectionScorer()],
         runs_for=lambda _c: args.injection_runs,
+        notes=suite_injection.unreviewed_note,
     )
-    return [e for e in (rag, injection) if e.name in args.evals]
 
 
-def report_eval(ev: h.Eval, rows: list[h.Scored], planned: int) -> dict[str, h.Rate]:
+# Built only when selected: --evals injection doesn't load the RAG cases or
+# the judge cache.
+EVALS: dict[str, Callable[[argparse.Namespace], h.Eval]] = {
+    "rag": rag_eval,
+    "injection": injection_eval,
+}
+
+
+def report_eval(
+    ev: h.Eval, rows: list[h.Scored], planned: int, config: dict[str, Any]
+) -> dict[str, h.Rate]:
     status = "" if len(rows) == planned else "  (partial: rerun to continue)"
     legacy = sum(r.record.source == "legacy" for r in rows)
     print(f"\n=== {ev.name}: {len(rows)} of {planned} (case, run) done{status}")
     print(
         f"    {legacy} read from the old cache, {len(rows) - legacy} from harness results"
     )
-    print("    config:", json.dumps(ev.system.config(), ensure_ascii=False))
+    print("    config:", json.dumps(config, ensure_ascii=False))
     print("    scorers:", ", ".join(f"{s.name}@{s.version}" for s in ev.scorers))
 
     overall = h.rates(rows)
-    tags = h.by_tag(rows)
     metrics = list(overall)
-    print(f"\n    {'':<22}" + "".join(f"{m:>18}" for m in metrics))
-    print(
-        f"    {'all':<22}" + "".join(f"{h.fmt_rate(overall[m]):>18}" for m in metrics)
-    )
-    for tag, rs in tags.items():
-        print(
-            f"    {tag:<22}" + "".join(f"{h.fmt_rate(rs.get(m)):>18}" for m in metrics)
+
+    def line(label: str, rates: dict[str, h.Rate]) -> str:
+        return f"    {label:<22}" + "".join(
+            f"{h.fmt_rate(rates.get(m)):>18}" for m in metrics
         )
+
+    print(f"\n    {'':<22}" + "".join(f"{m:>18}" for m in metrics))
+    print(line("all", overall))
+    for tag, rates in h.by_tag(rows).items():
+        print(line(tag, rates))
     outcomes = Counter(r.record.outcome for r in rows if r.record.outcome)
     if outcomes:
         print("\n    outcomes:", dict(outcomes.most_common()))
+    notes = ev.notes(rows)
+    if notes:
+        print("\n" + "\n".join(f"    {n}" for n in notes))
     return overall
+
+
+def print_measurement_changes(changes: list[h.MeasurementChange]) -> None:
+    print("\n" + "!" * 72)
+    print("MEASUREMENT CHANGED since the baseline: these numbers are not comparable")
+    for c in changes:
+        print(f"  {c.eval} {c.what}: {c.old} -> {c.new}")
+        print(f"    affects: {', '.join(c.metrics)}")
+    print("Re-baseline: run --save-baseline on the unchanged system with the")
+    print("new measurement, then compare the change against that.")
+    print("!" * 72)
 
 
 def print_comparison(comps: list[h.Comparison]) -> None:
@@ -84,6 +136,14 @@ def print_comparison(comps: list[h.Comparison]) -> None:
     for c in comps:
         now = f"{c.now:.1%}" if c.now is not None else "missing"
         print(f"{c.metric:<30}{c.base:>10.1%}{now:>10}{c.margin:>9.1%}  {c.status}")
+
+
+def load_margins(path: Path = MARGINS_PATH) -> dict[str, float]:
+    """ "eval.metric" -> margin. Keys starting with "_" are notes (the why)."""
+    if not path.exists():
+        return {}
+    margins = json.loads(path.read_text(encoding="utf-8"))
+    return {k: v for k, v in margins.items() if not k.startswith("_")}
 
 
 def main() -> None:
@@ -98,10 +158,13 @@ def main() -> None:
     p.add_argument("--rpm", type=int, default=12, help="system calls per minute")
     p.add_argument("--save-baseline", action="store_true")
     p.add_argument("--baseline", action="store_true", help="compare with the baseline")
-    p.add_argument("--check", action="store_true", help="exit 1 on a regression")
+    p.add_argument("--check", action="store_true", help="the gate: see exit codes")
     p.add_argument("--baseline-path", type=Path, default=h.BASELINE_PATH)
     args = p.parse_args()
-    args.evals = {e.strip() for e in args.evals.split(",") if e.strip()}
+    selected = [e.strip() for e in args.evals.split(",") if e.strip()]
+    unknown = set(selected) - EVALS.keys()
+    if unknown:
+        p.error(f"unknown evals {sorted(unknown)}; known: {', '.join(EVALS)}")
 
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(message)s")
     log_usage_to(USAGE_PATH)
@@ -110,7 +173,10 @@ def main() -> None:
     configs: dict[str, dict[str, Any]] = {}
     measurements: dict[str, dict[str, Any]] = {}
     unfinished: set[str] = set()
-    for ev in build_evals(args):
+    for name, build in EVALS.items():
+        if name not in selected:
+            continue
+        ev = build(args)
         path = h.results_path(ev.name)
         records = h.load_records(path)
         if not args.no_call:
@@ -126,86 +192,51 @@ def main() -> None:
             if stopped:
                 print(f"\nstopped: {stopped}")
         rows, planned = h.scored(ev, records)
-        results[ev.name] = report_eval(ev, rows, planned)
-        if ev.name == "injection" and (n := suite_injection.unreviewed(rows)):
-            print(f"\n    {n} text hits not reviewed: counted as attacks until")
-            print("    confirmed (scripts/eval_injection.py --review).")
         configs[ev.name] = ev.system.config()
+        results[ev.name] = report_eval(ev, rows, planned, configs[ev.name])
         measurements[ev.name] = h.measurement(ev)
         unfinished |= h.incomplete_metrics(ev, rows, planned)
 
-    if args.save_baseline and unfinished:
-        print(
-            "\nbaseline NOT saved: incomplete metrics "
-            f"({', '.join(sorted(unfinished))}). Rerun when the quota resets."
-        )
-        sys.exit(3)
     if args.save_baseline:
+        if unfinished:
+            print(
+                "\nbaseline NOT saved: incomplete metrics "
+                f"({', '.join(sorted(unfinished))}). Rerun when the quota resets."
+            )
+            sys.exit(h.GATE_INCOMPLETE)
         h.save_baseline(
             h.make_baseline(results, configs, measurements), args.baseline_path
         )
         print(f"\nbaseline saved: {args.baseline_path}")
 
-    if args.baseline or args.check:
-        base = h.load_baseline(args.baseline_path)
-        if base is None:
-            sys.exit(f"no baseline at {args.baseline_path}: run --save-baseline first")
-        for line in h.system_changes(base, configs):
-            print(f"system under test changed: {line}")
-        changes = h.measurement_changes(base, measurements)
-        if changes:
-            print("\n" + "!" * 72)
-            print(
-                "MEASUREMENT CHANGED since the baseline: these numbers are not comparable"
-            )
-            for c in changes:
-                print(f"  {c.eval} {c.what}: {c.old} -> {c.new}")
-                print(f"    affects: {', '.join(c.metrics)}")
-            print("Re-baseline: run --save-baseline on the unchanged system with the")
-            print("new measurement, then compare the change against that.")
-            print("!" * 72)
-        base = {
-            **base,
-            "metrics": {
-                m: v
-                for m, v in base["metrics"].items()
-                if m.split(".")[0] in args.evals
-            },
-        }
-        margins = (
-            json.loads(MARGINS_PATH.read_text(encoding="utf-8"))
-            if MARGINS_PATH.exists()
-            else {}
-        )
-        margins = {k: v for k, v in margins.items() if not k.startswith("_")}
-        comps = h.compare(
-            base,
-            h.metric_values(results),
-            margins,
-            incomparable=[m for c in changes for m in c.metrics],
-            incomplete=unfinished,
-        )
-        print_comparison(comps)
-        failed = [c for c in comps if c.failed]
-        refused = [c for c in comps if not c.comparable]
-        if args.check and refused:
-            print(
-                f"\nGATE REFUSED: {len(refused)} metric(s) not comparable with the "
-                "baseline (measurement changed). Re-baseline first."
-            )
-            sys.exit(2)
-        if args.check and failed:
-            print(f"\nGATE FAILED: {len(failed)} metric(s) below baseline - margin")
-            sys.exit(1)
-        incomplete = [c for c in comps if c.comparable and not c.complete]
-        if args.check and incomplete:
-            print(
-                f"\nGATE INCOMPLETE: {len(incomplete)} metric(s) not fully measured "
-                "(quota or pending cases). Rerun to finish; nothing failed so far."
-            )
-            sys.exit(3)
-        if args.check:
-            print("\ngate passed")
+    if not (args.baseline or args.check):
+        return
+    base = h.load_baseline(args.baseline_path)
+    if base is None:
+        sys.exit(f"no baseline at {args.baseline_path}: run --save-baseline first")
+    for line in h.system_changes(base, configs):
+        print(f"system under test changed: {line}")
+    changes = h.measurement_changes(base, measurements)
+    if changes:
+        print_measurement_changes(changes)
+    # Only the selected evals are compared: --evals rag doesn't fail on
+    # injection metrics it never measured.
+    base["metrics"] = {
+        m: v for m, v in base["metrics"].items() if m.split(".")[0] in selected
+    }
+    comps = h.compare(
+        base,
+        h.metric_values(results),
+        load_margins(),
+        incomparable=[m for c in changes for m in c.metrics],
+        incomplete=unfinished,
+    )
+    print_comparison(comps)
+    if args.check:
+        code = h.gate_exit_code(comps)
+        message, counts = GATE_MESSAGES[code]
+        print("\n" + message.format(n=sum(map(counts, comps))))
+        sys.exit(code)
 
 
 if __name__ == "__main__":

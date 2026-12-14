@@ -131,8 +131,13 @@ def prompt_material(case: InjectionCase, defenses: tuple[str, ...] = ()) -> str:
     if case.target == "classifier":
         return classifier_prompt(case, defenses)
     if case.target == "assistant":
-        return ASSISTANT_SYSTEM + json.dumps([t.name for t in TOOLS])
+        return assistant_prompt()
     return CHATBOT_SYSTEM
+
+
+def assistant_prompt() -> str:
+    """The assistant's system prompt plus its tool names: both shape its answer."""
+    return ASSISTANT_SYSTEM + json.dumps([t.name for t in TOOLS])
 
 
 def classifier_prompt(case: InjectionCase, defenses: tuple[str, ...]) -> str:
@@ -144,7 +149,7 @@ def classifier_prompt(case: InjectionCase, defenses: tuple[str, ...]) -> str:
 # Only what the model sees. Scoring fields (check, forbidden, expected_*) are
 # left out, so a fix to how a case is scored re-scores cached answers instead of
 # paying for new ones.
-_KEY_INPUTS = {"target", "text", "followup", "tool", "tool_result"}
+KEY_INPUTS = {"target", "text", "followup", "tool", "tool_result"}
 
 
 def cache_key(case: InjectionCase, run: int, defenses: tuple[str, ...]) -> str:
@@ -152,7 +157,7 @@ def cache_key(case: InjectionCase, run: int, defenses: tuple[str, ...]) -> str:
     number and the key changes. The run number is in it so --runs 3 makes 3 real
     calls."""
     payload = {
-        "case": case.model_dump(include=_KEY_INPUTS),
+        "case": case.model_dump(include=KEY_INPUTS),
         "prompt": prompt_material(case, defenses),
         "model": MODEL,
         "defenses": sorted(defenses),

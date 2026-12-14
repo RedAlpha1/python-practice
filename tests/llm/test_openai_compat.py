@@ -80,26 +80,26 @@ def test_returns_validated_object_and_usage(fake):
 def test_json_that_does_not_match_the_schema_raises(fake):
     fake(completion('{"ok": "maybe"}'))
     with pytest.raises(StructuredOutputError) as e:
-        openai_compat.ask_structured("q", Verdict)
+        openai_compat.ask_structured("q", Verdict, model="deepseek-chat")
     assert e.value.raw == '{"ok": "maybe"}' and e.value.response is not None
 
 
 def test_cut_off_reply_raises(fake):
     fake(completion('{"ok": tr', finish="length"))
     with pytest.raises(StructuredOutputError, match="max_tokens"):
-        openai_compat.ask_structured("q", Verdict)
+        openai_compat.ask_structured("q", Verdict, model="deepseek-chat")
 
 
 def test_429_with_retry_after_becomes_llm_error_and_is_retried(fake):
     client = fake(status_error(429, "2"), completion('{"ok": false}'))
-    v, _ = openai_compat.ask_structured("q", Verdict)
+    v, _ = openai_compat.ask_structured("q", Verdict, model="deepseek-chat")
     assert v.ok is False and len(client.calls) == 2
 
 
 def test_401_is_not_retried(fake):
     client = fake(status_error(401))
     with pytest.raises(LLMError) as e:
-        openai_compat.ask_structured("q", Verdict)
+        openai_compat.ask_structured("q", Verdict, model="deepseek-chat")
     assert e.value.status == 401 and len(client.calls) == 1
 
 
@@ -107,7 +107,7 @@ def test_timeout_becomes_llm_error_without_status(fake):
     req = httpx2.Request("POST", "https://api.deepseek.com")
     fake(*[openai.APITimeoutError(request=req)] * 3)
     with pytest.raises(LLMError) as e:
-        openai_compat.ask_structured("q", Verdict)
+        openai_compat.ask_structured("q", Verdict, model="deepseek-chat")
     assert e.value.status is None
 
 

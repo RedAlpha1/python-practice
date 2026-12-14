@@ -3,7 +3,7 @@
 from collections.abc import Sequence
 from typing import Annotated, Any, Literal, assert_never
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from ai_lab.models import Message
 
@@ -49,6 +49,27 @@ class StructuredOutputError(Exception):
         super().__init__(message)
         self.raw = raw
         self.response = response
+
+
+def parse_structured[T: BaseModel](
+    text: str, schema: type[T], response: LLMResponse
+) -> T:
+    """The reply as `schema`, or StructuredOutputError. Every backend's
+    ask_structured ends here, so the contract is the same whoever answered."""
+    if response.finish_reason != "stop":  # cut off, blocked, or otherwise unfinished
+        raise StructuredOutputError(
+            f"reply is not a finished answer (finish_reason={response.finish_reason})",
+            raw=text,
+            response=response,
+        )
+    try:
+        return schema.model_validate_json(text)
+    except ValidationError as e:
+        raise StructuredOutputError(
+            f"model output does not match {schema.__name__}: {e}",
+            raw=text,
+            response=response,
+        ) from e
 
 
 class TextDelta(BaseModel):

@@ -17,6 +17,7 @@ from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any, Literal
 
+from ai_lab.evals import store
 from ai_lab.evals.retrieval import Query
 from ai_lab.llm import LLMError, call_context
 from ai_lab.rag import (
@@ -278,6 +279,13 @@ def to_entry(
         "run": run,
         "prompt_version": prompt_version,
         "model": model,
+        **result_fields(result),
+    }
+
+
+def result_fields(result: RagResult) -> dict[str, Any]:
+    """What a RagResult stores as: outcome, answer, sources, rejected."""
+    return {
         "outcome": result.outcome,
         "answer": result.answer.model_dump(mode="json"),
         "sources": [s.model_dump(mode="json") for s in result.sources],
@@ -299,28 +307,12 @@ def from_entry(entry: CacheEntry) -> RagResult:
 
 
 def load_cache(path: Path = CACHE_PATH) -> dict[str, CacheEntry]:
-    """key -> entry. Unreadable lines are skipped with a warning, not fatal: a
-    crash mid-write leaves at most one broken last line."""
-    if not path.exists():
-        return {}
-    cache: dict[str, CacheEntry] = {}
-    for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-        if not line.strip():
-            continue
-        try:
-            entry = json.loads(line)
-            cache[entry["key"]] = entry
-        except (json.JSONDecodeError, KeyError, TypeError):
-            logger.warning("skipping %s line %d: not a cache entry", path, lineno)
-    return cache
+    """key -> entry. A half-written last line is skipped with a warning."""
+    return store.load_by_key(path, parse=lambda d: d, key=lambda e: e["key"])
 
 
 def append_entry(entry: CacheEntry, path: Path = CACHE_PATH) -> None:
-    """One line per result, written as soon as it arrives: a run stopped by the
-    daily quota keeps everything it finished."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a", encoding="utf-8") as f:
-        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    store.append_json(path, entry)
 
 
 # --- plan and run ---------------------------------------------------------------------

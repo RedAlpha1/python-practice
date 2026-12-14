@@ -16,7 +16,6 @@ class Settings(BaseSettings):
     # DeepSeek (OpenAI-compatible API). Optional: only the judge uses it.
     deepseek_api_key: SecretStr | None = None
     deepseek_base_url: str = "https://api.deepseek.com"
-    deepseek_model: str = "deepseek-chat"
     # OpenRouter (OpenAI-compatible, many vendors). Optional: only the judge uses it.
     openrouter_api_key: SecretStr | None = Field(
         default=None,

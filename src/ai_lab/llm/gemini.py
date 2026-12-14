@@ -15,7 +15,7 @@ import httpx
 from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel
 
 from ai_lab.config import get_settings
 from ai_lab.llm.retry import retry_llm
@@ -27,7 +27,6 @@ from ai_lab.llm.schemas import (
     LLMResponse,
     StreamDone,
     StreamEvent,
-    StructuredOutputError,
     TextDelta,
     ToolCall,
     ToolResult,
@@ -35,6 +34,7 @@ from ai_lab.llm.schemas import (
     ToolSpec,
     Turn,
     UserText,
+    parse_structured,
 )
 from ai_lab.llm.usage import record
 from ai_lab.resilience import Timer
@@ -409,20 +409,7 @@ def ask_structured[T: BaseModel](
         first_token_ms=None,
     )
 
-    if response.finish_reason != "stop":  # cut off, blocked, or otherwise unfinished
-        raise StructuredOutputError(
-            f"reply is not a finished answer (finish_reason={response.finish_reason})",
-            raw=text,
-            response=response,
-        )
-    try:
-        return schema.model_validate_json(text), response
-    except ValidationError as e:
-        raise StructuredOutputError(
-            f"model output does not match {schema.__name__}: {e}",
-            raw=text,
-            response=response,
-        ) from e
+    return parse_structured(text, schema, response), response
 
 
 # --- Embeddings -------------------------------------------------------------

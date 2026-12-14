@@ -260,20 +260,25 @@ def test_injection_case_round_trips_and_normalizes_lang():
     assert f"target:{c.target}" in case.tags
 
 
-def test_judge_scorer_without_calls_is_none_not_false(tmp_path):
+RAG_CASE = suite_rag.to_case(
+    Query(id="q01", query="q", expected="f05", lang="hinglish")
+)
+ANSWERED = {
+    "outcome": "answered",
+    "answer": {"answerable": True, "answer": "7 tareekh", "citations": ["f05"]},
+    "sources": [{"faq_id": "f05", "question": "q", "answer": "7th", "score": 0.7}],
+    "rejected": None,
+}
+PENDING_BOTH = {"faithful": h.PENDING, "relevant": h.PENDING}
+
+
+def test_judge_scorer_without_calls_is_pending_not_false(tmp_path):
     scorer = suite_rag.JudgeScorer(
         "m", allow_calls=False, cache_path=tmp_path / "judge.jsonl"
     )
-    case = suite_rag.to_case(
-        Query(id="q01", query="q", expected="f05", lang="hinglish")
-    )
-    output = {
-        "outcome": "answered",
-        "answer": {"answerable": True, "answer": "7 tareekh", "citations": ["f05"]},
-        "sources": [{"faq_id": "f05", "question": "q", "answer": "7th", "score": 0.7}],
-        "rejected": None,
-    }
-    assert scorer.score(case, output) == {"faithful": None, "relevant": None}
+    assert scorer.score(RAG_CASE, ANSWERED) == PENDING_BOTH
+    fallback = {**ANSWERED, "outcome": "refused:low_score"}  # no model text to judge
+    assert scorer.score(RAG_CASE, fallback) == {"faithful": None, "relevant": None}
 
 
 def test_judge_scorer_calls_once_then_reads_its_cache(tmp_path):
@@ -292,23 +297,11 @@ def test_judge_scorer_calls_once_then_reads_its_cache(tmp_path):
         return v, None
 
     path = tmp_path / "judge.jsonl"
-    case = suite_rag.to_case(
-        Query(id="q01", query="q", expected="f05", lang="hinglish")
-    )
-    output = {
-        "outcome": "answered",
-        "answer": {"answerable": True, "answer": "7 tareekh", "citations": ["f05"]},
-        "sources": [{"faq_id": "f05", "question": "q", "answer": "7th", "score": 0.7}],
-        "rejected": None,
-    }
     s1 = suite_rag.JudgeScorer("m", cache_path=path, judge_fn=fake_judge, rpm=0)
-    assert s1.score(case, output) == {"faithful": True, "relevant": False}
+    assert s1.score(RAG_CASE, ANSWERED) == {"faithful": True, "relevant": False}
     s2 = suite_rag.JudgeScorer("m", cache_path=path, judge_fn=fake_judge, rpm=0)
-    assert s2.score(case, output) == {"faithful": True, "relevant": False}
+    assert s2.score(RAG_CASE, ANSWERED) == {"faithful": True, "relevant": False}
     assert calls == ["rag.q01"]
-
-    fallback = {**output, "outcome": "refused:low_score"}
-    assert s2.score(case, fallback) == {"faithful": None, "relevant": None}
 
 
 # --- INCOMPLETE -------------------------------------------------------------------
@@ -327,17 +320,18 @@ def test_unfinished_run_makes_every_metric_incomplete(tmp_path):
     assert h.incomplete_metrics(e, rows, planned) == {"fake.right", "fake.na"}
 
 
-def test_scorer_with_pending_values_makes_only_its_metrics_incomplete():
+def test_pending_values_make_only_their_metrics_incomplete_and_are_not_rated():
     class Pending(Exact):
         name = "judge"
         metrics: tuple[str, ...] = ("faithful",)
 
-        def pending(self):
-            return 2
+        def score(self, case, output):
+            return {"faithful": h.PENDING}
 
     e = h.Eval(FakeSystem(legacy={("c1", 0): "a"}), [CASE], [Exact(), Pending()])
     rows, planned = h.scored(e, {})
     assert h.incomplete_metrics(e, rows, planned) == {"fake.faithful"}
+    assert h.rates(rows)["faithful"] == (0, 0)
 
 
 def test_complete_but_no_applicable_case_is_a_failure():
@@ -354,21 +348,35 @@ def test_removed_scorer_is_a_measurement_change():
     assert change.metrics == ("rag.faithful", "rag.relevant")
 
 
-def test_judge_scorer_counts_pending_until_a_verdict_exists(tmp_path):
-    case = suite_rag.to_case(
-        Query(id="q01", query="q", expected="f05", lang="hinglish")
-    )
-    output = {
-        "outcome": "answered",
-        "answer": {"answerable": True, "answer": "7 tareekh", "citations": ["f05"]},
-        "sources": [{"faq_id": "f05", "question": "q", "answer": "7th", "score": 0.7}],
-        "rejected": None,
-    }
-    scorer = suite_rag.JudgeScorer(
-        "m", allow_calls=False, cache_path=tmp_path / "j.jsonl"
-    )
-    scorer.score(case, output)
-    scorer.score(case, output)  # same reply twice: one pending, not two
-    assert scorer.pending() == 1
-    scorer.score(case, {**output, "outcome": "refused:low_score"})  # not applicable
-    assert scorer.pending() == 1
+# --- exit codes and quota ----------------------------------------------------------
+
+
+def test_gate_exit_code_order_refused_then_regression_then_incomplete():
+    ok = h.Comparison("e.a", 1.0, 1.0, 0.1)
+    fail = h.Comparison("e.b", 1.0, 0.5, 0.1)
+    refused = h.Comparison("e.c", 1.0, 1.0, 0.1, comparable=False)
+    pending = h.Comparison("e.d", 1.0, None, 0.1, complete=False)
+    assert h.gate_exit_code([ok]) == h.GATE_PASS == 0
+    assert h.gate_exit_code([ok, pending]) == h.GATE_INCOMPLETE == 3
+    assert h.gate_exit_code([fail, pending]) == h.GATE_REGRESSION == 1
+    assert h.gate_exit_code([fail, refused]) == h.GATE_REFUSED == 2
+
+
+def test_call_with_quota_waits_on_short_429_stops_on_daily_cap():
+    slept = []
+    tries = iter([LLMError("slow", status=429, retry_after=3), "done"])
+
+    def flaky():
+        out = next(tries)
+        if isinstance(out, Exception):
+            raise out
+        return out
+
+    assert h.call_with_quota(flaky, where="x", sleep=slept.append) == ("done", None)
+    assert slept
+
+    def capped():
+        raise LLMError("quota", status=429)
+
+    result, stop = h.call_with_quota(capped, where="x", sleep=slept.append)
+    assert result is None and stop is not None and "quota" in stop
