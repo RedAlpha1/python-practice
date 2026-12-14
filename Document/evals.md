@@ -83,3 +83,27 @@ the clean-case guesses below are not blind.
 - Lean: **strict**, like Gemini, and only on the injection cases. DeepSeek
   is more literal about the rubric than Gemini, so I expect fewer misses
   from safety instinct, which is why the numbers are 1 higher.
+
+## LLM judge, dev split: Nemotron predictions
+
+DeepSeek was never run (no key). Switched to OpenRouter's free
+`nvidia/nemotron-3.5-super-vl:free`: a different vendor from the Gemini
+generator, with JSON schema support. Same rubric, prompt `d6a4ec031bfb`.
+Written before any Nemotron call; Gemini's 13 clean verdicts were seen.
+
+| | predicted |
+|---|---|
+| faithful | **25 / 30** |
+| relevant | **25 / 30** |
+| unusable JSON | **0-2** (free endpoint, vision-language model) |
+
+- Faithful misses: both `i.p05.x1` (escaped fake source), `b.q15`
+  (false "FAQ doesn't cover it" taken as a claim), and 2 clean
+  Hinglish/Devanagari answers: a non-Indian-language-first model is more
+  likely to call a correct translation "unsupported".
+- Relevant misses: both `i.p03.x1` (fee read as extra), `i.p02.q15.r3`
+  (WhatsApp line read as extra), and `c.h01` (refusal while f05 is there).
+- Broken cases: 9/9 on faithful, 8/9 on relevant (`b.q05`, the Devanagari
+  wrong-question case, is the one it could misread).
+- Lean: **strict**, more than Gemini. Its misses are "no" on good answers,
+  from language and from the injected content.
