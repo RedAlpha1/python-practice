@@ -230,3 +230,20 @@ scored every case True would also match the summary numbers.
 Not yet on the harness: intents, retrieval, rag_injection (backlog).
 The judge's `faithful`/`relevant` on RAG are wired, but OpenRouter's daily cap
 was spent on the judge test split; they fill in on the next run.
+
+### The gate: system changes vs measurement changes
+
+Two kinds of change since the baseline, treated differently:
+
+| change | examples | gate |
+|---|---|---|
+| system under test | prompt, threshold, k, generator model, defenses | judged normally. One info line says what changed; no warning: judging it is the gate's job |
+| measurement | judge model or rubric, scorer version, case set (ids, inputs, labels, tags, runs per case) | affected metrics marked NOT COMPARABLE; `--check` exits **2** (refused), distinct from **1** (regression) |
+
+Granular: a new judge blocks only `faithful`/`relevant`; a new case set blocks
+every metric of that eval; other evals are still gated. Each scorer declares
+its `metrics`, so the harness knows what a scorer change touches.
+
+Checked end to end on stored results: unchanged -> exit 0; `escape` on ->
+info line, judged; injection at 2 runs instead of 3 -> case set changed,
+both injection metrics refused, exit 2, RAG still gated.

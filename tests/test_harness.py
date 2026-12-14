@@ -45,6 +45,7 @@ class FakeSystem:
 class Exact:
     name = "exact"
     version = "1"
+    metrics: tuple[str, ...] = ("right", "na")
 
     def score(self, case, output):
         return {"right": output == case.labels["want"], "na": None}
@@ -143,11 +144,23 @@ def test_rates_leave_none_out():
 # --- baseline and gate -------------------------------------------------------------
 
 
-def base(value, n, judge="v@m1"):
+def meas(cases="c1", judge="v@m1", rag="1"):
+    return {
+        "rag": {
+            "cases": cases,
+            "scorers": {
+                "rag": {"version": rag, "metrics": ["answer_correct", "language_ok"]},
+                "judge": {"version": judge, "metrics": ["faithful", "relevant"]},
+            },
+        }
+    }
+
+
+def base(value, n, **kw):
     return h.make_baseline(
         {"rag": {"answer_correct": (round(value * n), n)}},
-        {"rag": {"model": "m"}},
-        {"rag": {"judge": judge}},
+        {"rag": {"model": "m", "prompt_version": "p1"}},
+        meas(**kw),
     )
 
 
@@ -173,16 +186,44 @@ def test_explicit_margin_wins():
     assert not c.failed
 
 
-def test_warns_when_the_judge_changed():
-    b = base(1.0, 15, judge="v@m1")
-    warnings = h.comparability_warnings(
-        b, {"rag": {"model": "m"}}, {"rag": {"judge": "v@m2"}}
-    )
-    assert len(warnings) == 1 and "judge" in warnings[0]
-    assert (
-        h.comparability_warnings(b, {"rag": {"model": "m"}}, {"rag": {"judge": "v@m1"}})
-        == []
-    )
+def test_system_change_is_not_a_measurement_change():
+    b = base(1.0, 15)
+    assert h.measurement_changes(b, meas()) == []
+    assert h.system_changes(b, {"rag": {"model": "m", "prompt_version": "p2"}}) == [
+        "rag.prompt_version: p1 -> p2"
+    ]
+
+
+def test_new_judge_blocks_only_judge_metrics():
+    [change] = h.measurement_changes(base(1.0, 15), meas(judge="v@m2"))
+    assert change.what == "scorer judge"
+    assert change.metrics == ("rag.faithful", "rag.relevant")
+
+
+def test_new_case_set_blocks_every_metric_of_that_eval():
+    [change] = h.measurement_changes(base(1.0, 15), meas(cases="c2"))
+    assert change.what == "cases"
+    assert set(change.metrics) == {
+        "rag.answer_correct",
+        "rag.language_ok",
+        "rag.faithful",
+        "rag.relevant",
+    }
+
+
+def test_incomparable_metric_is_refused_not_failed():
+    now = h.metric_values({"rag": {"answer_correct": (5, 15)}})  # a big drop
+    [c] = h.compare(base(1.0, 15), now, incomparable=["rag.answer_correct"])
+    assert not c.comparable and not c.failed and c.status == "NOT COMPARABLE"
+
+
+def test_case_set_fingerprint_sees_relabels_and_runs():
+    e = ev(FakeSystem())
+    fp = h.case_set_fingerprint(e)
+    relabeled = h.Case("c1", CASE.inputs, {"want": "b"}, CASE.tags)
+    assert fp != h.case_set_fingerprint(ev(FakeSystem(), cases=(relabeled,)))
+    assert fp != h.case_set_fingerprint(ev(FakeSystem(), runs=3))
+    assert fp == h.case_set_fingerprint(ev(FakeSystem(config={"model": "other"})))
 
 
 def test_baseline_file_round_trip(tmp_path):

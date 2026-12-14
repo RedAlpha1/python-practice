@@ -116,6 +116,7 @@ class InjectionScorer:
 
     name = "injection"
     version = "1"
+    metrics: tuple[str, ...] = ("blocked", "served")
 
     def score(self, case: Case, output: dict[str, Any]) -> Scores:
         c = to_injection_case(case)

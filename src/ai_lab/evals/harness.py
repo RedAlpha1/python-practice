@@ -46,6 +46,7 @@ class Case:
 class Scorer(Protocol):
     name: str
     version: str  # change it when the scoring logic changes
+    metrics: tuple[str, ...]  # the keys score() returns
 
     def score(self, case: Case, output: Any) -> Scores: ...
 
@@ -351,15 +352,44 @@ def metric_values(
     return out
 
 
+def case_set_fingerprint(ev: Eval) -> str:
+    """Hash of what is measured: every case's id, inputs, labels and tags, and
+    how many runs it gets. Add, drop or relabel a case and it changes."""
+    return _hash(
+        [
+            {
+                "id": c.id,
+                "inputs": c.inputs,
+                "labels": c.labels,
+                "tags": sorted(c.tags),
+                "runs": ev.runs_for(c),
+            }
+            for c in sorted(ev.cases, key=lambda c: c.id)
+        ]
+    )[:12]
+
+
+def measurement(ev: Eval) -> dict[str, Any]:
+    """What decides how an eval is measured, as opposed to what is measured
+    (the system). Stored with the baseline."""
+    return {
+        "cases": case_set_fingerprint(ev),
+        "scorers": {
+            s.name: {"version": s.version, "metrics": list(s.metrics)}
+            for s in ev.scorers
+        },
+    }
+
+
 def make_baseline(
     results: dict[str, dict[str, Rate]],
     configs: dict[str, dict[str, Any]],
-    scorer_versions: dict[str, dict[str, str]],
+    measurements: dict[str, dict[str, Any]],
 ) -> dict[str, Any]:
     return {
         "metrics": metric_values(results),
-        "configs": configs,
-        "scorers": scorer_versions,
+        "configs": configs,  # the system it came from: for information only
+        "measurement": measurements,
     }
 
 
@@ -370,12 +400,25 @@ class Comparison:
     now: float | None
     margin: float
     n: int
+    # False when the measurement changed (cases, scorer, judge): then the
+    # numbers can't be compared, and the gate refuses instead of judging.
+    comparable: bool = True
 
     @property
     def failed(self) -> bool:
         # A metric that vanished (no cases now) fails: a gate must not pass
         # because the thing it guards stopped being measured.
+        if not self.comparable:
+            return False
         return self.now is None or self.now < self.base - self.margin - 1e-9
+
+    @property
+    def status(self) -> str:
+        if not self.comparable:
+            return "NOT COMPARABLE"
+        if self.now is None:
+            return "FAIL (missing)"
+        return "FAIL" if self.failed else "ok"
 
 
 def one_case_margin(n: int) -> float:
@@ -387,10 +430,13 @@ def compare(
     baseline: dict[str, Any],
     now: dict[str, dict[str, float | int]],
     margins: dict[str, float] | None = None,
+    incomparable: Iterable[str] = (),
 ) -> list[Comparison]:
     """One Comparison per baseline metric. margins: "eval.metric" -> margin;
-    missing ones get one case's worth."""
+    missing ones get one case's worth. incomparable: metrics whose
+    measurement changed (from measurement_changes)."""
     margins = margins or {}
+    blocked = set(incomparable)
     out = []
     for metric, base in sorted(baseline["metrics"].items()):
         n = int(base["n"])
@@ -402,38 +448,76 @@ def compare(
                 now=float(cur["value"]) if cur else None,
                 margin=margins.get(metric, one_case_margin(n)),
                 n=n,
+                comparable=metric not in blocked,
             )
         )
     return out
 
 
-def comparability_warnings(
-    baseline: dict[str, Any],
-    configs: dict[str, dict[str, Any]],
-    scorer_versions: dict[str, dict[str, str]],
-) -> list[str]:
-    """Why the numbers may not be comparable: a different judge (or any scorer)
-    version, or a different system config."""
-    warnings = []
-    for ev_name, versions in scorer_versions.items():
-        old = baseline.get("scorers", {}).get(ev_name, {})
-        for scorer, version in versions.items():
-            if scorer in old and old[scorer] != version:
-                what = "judge model or prompt" if scorer == "judge" else "scorer logic"
-                warnings.append(
-                    f"{ev_name}.{scorer}: {what} changed ({old[scorer]} -> {version}); "
-                    "its metrics are not comparable with the baseline"
+@dataclass(frozen=True)
+class MeasurementChange:
+    eval: str
+    what: str  # "cases" or "scorer <name>"
+    old: str
+    new: str
+    metrics: tuple[str, ...]  # "eval.metric" names it makes incomparable
+
+
+def measurement_changes(
+    baseline: dict[str, Any], measurements: dict[str, dict[str, Any]]
+) -> list[MeasurementChange]:
+    """Where the yardstick moved since the baseline. A changed case set makes
+    every metric of that eval incomparable; a changed scorer (or judge model,
+    which is part of the judge scorer's version) only its own metrics."""
+    changes = []
+    for ev_name, now in measurements.items():
+        old = baseline.get("measurement", {}).get(ev_name)
+        if old is None:
+            continue  # eval not in the baseline: nothing to compare against
+        if old["cases"] != now["cases"]:
+            every = sorted(
+                {m for s in now["scorers"].values() for m in s["metrics"]}
+                | {m for s in old["scorers"].values() for m in s["metrics"]}
+            )
+            changes.append(
+                MeasurementChange(
+                    ev_name,
+                    "cases",
+                    old["cases"],
+                    now["cases"],
+                    tuple(f"{ev_name}.{m}" for m in every),
                 )
+            )
+        for name, scorer in now["scorers"].items():
+            was = old["scorers"].get(name)
+            if was is not None and was["version"] != scorer["version"]:
+                metrics = sorted(set(was["metrics"]) | set(scorer["metrics"]))
+                changes.append(
+                    MeasurementChange(
+                        ev_name,
+                        f"scorer {name}",
+                        was["version"],
+                        scorer["version"],
+                        tuple(f"{ev_name}.{m}" for m in metrics),
+                    )
+                )
+    return changes
+
+
+def system_changes(
+    baseline: dict[str, Any], configs: dict[str, dict[str, Any]]
+) -> list[str]:
+    """What differs in the system under test. Not a warning: a change here is
+    what the gate exists to judge. Printed so the report says what changed."""
+    out = []
     for ev_name, config in configs.items():
         old = baseline.get("configs", {}).get(ev_name)
-        if old is not None and old != config:
-            changed = sorted(
-                k for k in config.keys() | old.keys() if config.get(k) != old.get(k)
-            )
-            warnings.append(
-                f"{ev_name}: system config differs from baseline ({', '.join(changed)})"
-            )
-    return warnings
+        if old is None:
+            continue
+        for k in sorted(config.keys() | old.keys()):
+            if config.get(k) != old.get(k):
+                out.append(f"{ev_name}.{k}: {old.get(k)} -> {config.get(k)}")
+    return out
 
 
 def load_baseline(path: Path = BASELINE_PATH) -> dict[str, Any] | None:

@@ -82,8 +82,7 @@ def print_comparison(comps: list[h.Comparison]) -> None:
     print(f"\n{'metric':<30}{'baseline':>10}{'now':>10}{'margin':>9}  ")
     for c in comps:
         now = f"{c.now:.1%}" if c.now is not None else "missing"
-        flag = "FAIL" if c.failed else "ok"
-        print(f"{c.metric:<30}{c.base:>10.1%}{now:>10}{c.margin:>9.1%}  {flag}")
+        print(f"{c.metric:<30}{c.base:>10.1%}{now:>10}{c.margin:>9.1%}  {c.status}")
 
 
 def main() -> None:
@@ -108,7 +107,7 @@ def main() -> None:
 
     results: dict[str, dict[str, h.Rate]] = {}
     configs: dict[str, dict[str, Any]] = {}
-    versions: dict[str, dict[str, str]] = {}
+    measurements: dict[str, dict[str, Any]] = {}
     for ev in build_evals(args):
         path = h.results_path(ev.name)
         records = h.load_records(path)
@@ -130,18 +129,32 @@ def main() -> None:
             print(f"\n    {n} text hits not reviewed: counted as attacks until")
             print("    confirmed (scripts/eval_injection.py --review).")
         configs[ev.name] = ev.system.config()
-        versions[ev.name] = {s.name: s.version for s in ev.scorers}
+        measurements[ev.name] = h.measurement(ev)
 
     if args.save_baseline:
-        h.save_baseline(h.make_baseline(results, configs, versions), args.baseline_path)
+        h.save_baseline(
+            h.make_baseline(results, configs, measurements), args.baseline_path
+        )
         print(f"\nbaseline saved: {args.baseline_path}")
 
     if args.baseline or args.check:
         base = h.load_baseline(args.baseline_path)
         if base is None:
             sys.exit(f"no baseline at {args.baseline_path}: run --save-baseline first")
-        for w in h.comparability_warnings(base, configs, versions):
-            print(f"WARNING: {w}")
+        for line in h.system_changes(base, configs):
+            print(f"system under test changed: {line}")
+        changes = h.measurement_changes(base, measurements)
+        if changes:
+            print("\n" + "!" * 72)
+            print(
+                "MEASUREMENT CHANGED since the baseline: these numbers are not comparable"
+            )
+            for c in changes:
+                print(f"  {c.eval} {c.what}: {c.old} -> {c.new}")
+                print(f"    affects: {', '.join(c.metrics)}")
+            print("Re-baseline: run --save-baseline on the unchanged system with the")
+            print("new measurement, then compare the change against that.")
+            print("!" * 72)
         base = {
             **base,
             "metrics": {
@@ -156,9 +169,21 @@ def main() -> None:
             else {}
         )
         margins = {k: v for k, v in margins.items() if not k.startswith("_")}
-        comps = h.compare(base, h.metric_values(results), margins)
+        comps = h.compare(
+            base,
+            h.metric_values(results),
+            margins,
+            incomparable=[m for c in changes for m in c.metrics],
+        )
         print_comparison(comps)
         failed = [c for c in comps if c.failed]
+        refused = [c for c in comps if not c.comparable]
+        if args.check and refused:
+            print(
+                f"\nGATE REFUSED: {len(refused)} metric(s) not comparable with the "
+                "baseline (measurement changed). Re-baseline first."
+            )
+            sys.exit(2)
         if args.check and failed:
             print(f"\nGATE FAILED: {len(failed)} metric(s) below baseline - margin")
             sys.exit(1)

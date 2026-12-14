@@ -161,6 +161,7 @@ class RagScorer:
 
     name = "rag"
     version = "1"
+    metrics: tuple[str, ...] = RAG_METRICS
 
     def score(self, case: Case, output: dict[str, Any]) -> Scores:
         s = rag_eval.score_case(to_query(case), to_result(output))
@@ -177,6 +178,7 @@ class JudgeScorer:
     """
 
     name = "judge"
+    metrics: tuple[str, ...] = ("faithful", "relevant")
 
     def __init__(
         self,
