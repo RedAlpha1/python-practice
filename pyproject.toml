@@ -12,6 +12,7 @@ dependencies = [
     "fastapi>=0.166.0",
     "google-genai>=2.31.0",
     "numpy>=2.5.5",
+    "openai>=3.68.0",
     "pgvector>=0.5.1",
     "psycopg-pool>=3.3.4",
     "psycopg[binary]>=3.3.9",

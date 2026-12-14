@@ -21,8 +21,14 @@ from pydantic import BaseModel, Field
 
 from ai_lab.evals import rag as rag_eval
 from ai_lab.evals.rag import CacheEntry, append_entry
-from ai_lab.llm import LLMError, LLMResponse, StructuredOutputError, call_context
-from ai_lab.llm.gemini import ask_structured
+from ai_lab.llm import (
+    LLMError,
+    LLMResponse,
+    StructuredOutputError,
+    call_context,
+    deepseek,
+    gemini,
+)
 from ai_lab.rag import SUPPORT_LINE
 from ai_lab.safety import escape_tags
 
@@ -187,7 +193,8 @@ def judge(
     prompt = build_judge_prompt(case.question, case.sources, case.answer)
     # 4096: a claims list for a long answer can pass the 1024 default, and a
     # cut-off reply is unusable JSON.
-    return ask_structured(
+    backend = deepseek if model.startswith("deepseek") else gemini
+    return backend.ask_structured(
         prompt, JudgeVerdict, system=RUBRIC, model=model, max_tokens=JUDGE_MAX_TOKENS
     )
 

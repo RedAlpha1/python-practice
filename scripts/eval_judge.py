@@ -52,7 +52,13 @@ def main() -> None:
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(message)s")
     log_usage_to(USAGE_PATH)
 
-    cases = [c for c in load_labels() if c.split == args.split]
+    # Broken first, then injection, then clean: the broken cases are where a
+    # judge is likely to disagree, so a run cut short by quota still says most.
+    order = {"broken": 0, "injection": 1, "clean": 2}
+    cases = sorted(
+        (c for c in load_labels() if c.split == args.split),
+        key=lambda c: (order[c.kind], c.break_type or ""),
+    )
     plan = make_plan(cases, prompt_version=JUDGE_PROMPT_VERSION, model=args.model)
     cache = load_cache()
 

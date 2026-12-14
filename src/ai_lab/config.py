@@ -13,6 +13,10 @@ class Settings(BaseSettings):
     # Per HTTP request. Without it a call with no response hangs forever and retry
     # never fires. Generous enough for thinking calls; lower it for chat latency.
     request_timeout_s: float = 60.0
+    # DeepSeek (OpenAI-compatible API). Optional: only the judge uses it.
+    deepseek_api_key: SecretStr | None = None
+    deepseek_base_url: str = "https://api.deepseek.com"
+    deepseek_model: str = "deepseek-chat"
     embed_model: str = "gemini-embedding-2"
     # One JSON line per vector. Vectors are never re-fetched, so do not delete it
     # casually: rebuilding a big corpus costs real quota.
