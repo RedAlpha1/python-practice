@@ -1,4 +1,4 @@
-"""DeepSeek backend with a fake OpenAI client: no network."""
+"""OpenAI-compatible backend (DeepSeek, OpenRouter) with a fake client: no network."""
 
 from types import SimpleNamespace
 
@@ -7,7 +7,7 @@ import openai
 import pytest
 from pydantic import BaseModel
 
-from ai_lab.llm import LLMError, StructuredOutputError, deepseek
+from ai_lab.llm import LLMError, StructuredOutputError, openai_compat
 
 
 class Verdict(BaseModel):
@@ -48,7 +48,7 @@ class FakeClient:
 def fake(monkeypatch):
     def install(*results):
         client = FakeClient(*results)
-        monkeypatch.setattr(deepseek, "_client", lambda: client)
+        monkeypatch.setattr(openai_compat, "_client", lambda provider: client)
         monkeypatch.setattr("ai_lab.llm.retry._sleep", lambda s: None)
         return client
 
@@ -64,7 +64,9 @@ def status_error(code, retry_after=None):
 
 def test_returns_validated_object_and_usage(fake):
     client = fake(completion('{"ok": true}', prompt=100, out=30, reasoning=20))
-    v, r = deepseek.ask_structured("q", Verdict, system="rubric", model="deepseek-x")
+    v, r = openai_compat.ask_structured(
+        "q", Verdict, system="rubric", model="deepseek-x"
+    )
     assert v == Verdict(ok=True)
     assert (r.input_tokens, r.output_tokens, r.thinking_tokens) == (100, 10, 20)
     assert r.model == "deepseek-x" and r.finish_reason == "stop"
@@ -78,26 +80,26 @@ def test_returns_validated_object_and_usage(fake):
 def test_json_that_does_not_match_the_schema_raises(fake):
     fake(completion('{"ok": "maybe"}'))
     with pytest.raises(StructuredOutputError) as e:
-        deepseek.ask_structured("q", Verdict)
+        openai_compat.ask_structured("q", Verdict)
     assert e.value.raw == '{"ok": "maybe"}' and e.value.response is not None
 
 
 def test_cut_off_reply_raises(fake):
     fake(completion('{"ok": tr', finish="length"))
     with pytest.raises(StructuredOutputError, match="max_tokens"):
-        deepseek.ask_structured("q", Verdict)
+        openai_compat.ask_structured("q", Verdict)
 
 
 def test_429_with_retry_after_becomes_llm_error_and_is_retried(fake):
     client = fake(status_error(429, "2"), completion('{"ok": false}'))
-    v, _ = deepseek.ask_structured("q", Verdict)
+    v, _ = openai_compat.ask_structured("q", Verdict)
     assert v.ok is False and len(client.calls) == 2
 
 
 def test_401_is_not_retried(fake):
     client = fake(status_error(401))
     with pytest.raises(LLMError) as e:
-        deepseek.ask_structured("q", Verdict)
+        openai_compat.ask_structured("q", Verdict)
     assert e.value.status == 401 and len(client.calls) == 1
 
 
@@ -105,5 +107,41 @@ def test_timeout_becomes_llm_error_without_status(fake):
     req = httpx2.Request("POST", "https://api.deepseek.com")
     fake(*[openai.APITimeoutError(request=req)] * 3)
     with pytest.raises(LLMError) as e:
-        deepseek.ask_structured("q", Verdict)
+        openai_compat.ask_structured("q", Verdict)
     assert e.value.status is None
+
+
+NEMOTRON = "nvidia/nemotron-3.5-super-vl:free"
+
+
+@pytest.mark.parametrize(
+    ("model", "provider"),
+    [
+        ("deepseek-chat", "deepseek"),
+        (NEMOTRON, "openrouter"),
+        ("gemini-3.8-flash", None),
+    ],
+)
+def test_provider_comes_from_the_model_id(model, provider):
+    assert openai_compat.provider_for(model) == provider
+
+
+def test_deepseek_gets_json_mode(fake):
+    client = fake(completion('{"ok": true}'))
+    openai_compat.ask_structured("q", Verdict, model="deepseek-chat")
+    assert client.calls[0]["response_format"] == {"type": "json_object"}
+
+
+def test_openrouter_gets_the_json_schema(fake):
+    client = fake(completion('{"ok": true}'))
+    openai_compat.ask_structured("q", Verdict, model=NEMOTRON)
+    fmt = client.calls[0]["response_format"]
+    assert fmt["type"] == "json_schema"
+    assert fmt["json_schema"]["name"] == "Verdict"
+    assert fmt["json_schema"]["schema"] == Verdict.model_json_schema()
+    assert client.calls[0]["model"] == NEMOTRON
+
+
+def test_a_gemini_model_id_is_refused():
+    with pytest.raises(ValueError, match="not an OpenAI-compatible"):
+        openai_compat.ask_structured("q", Verdict, model="gemini-3.8-flash")

@@ -26,8 +26,8 @@ from ai_lab.llm import (
     LLMResponse,
     StructuredOutputError,
     call_context,
-    deepseek,
     gemini,
+    openai_compat,
 )
 from ai_lab.rag import SUPPORT_LINE
 from ai_lab.safety import escape_tags
@@ -193,7 +193,7 @@ def judge(
     prompt = build_judge_prompt(case.question, case.sources, case.answer)
     # 4096: a claims list for a long answer can pass the 1024 default, and a
     # cut-off reply is unusable JSON.
-    backend = deepseek if model.startswith("deepseek") else gemini
+    backend = openai_compat if openai_compat.handles(model) else gemini
     return backend.ask_structured(
         prompt, JudgeVerdict, system=RUBRIC, model=model, max_tokens=JUDGE_MAX_TOKENS
     )

@@ -17,6 +17,9 @@ class Settings(BaseSettings):
     deepseek_api_key: SecretStr | None = None
     deepseek_base_url: str = "https://api.deepseek.com"
     deepseek_model: str = "deepseek-chat"
+    # OpenRouter (OpenAI-compatible, many vendors). Optional: only the judge uses it.
+    openrouter_api_key: SecretStr | None = None
+    openrouter_base_url: str = "https://openrouter.ai/api/v1"
     embed_model: str = "gemini-embedding-2"
     # One JSON line per vector. Vectors are never re-fetched, so do not delete it
     # casually: rebuilding a big corpus costs real quota.
