@@ -143,7 +143,7 @@ def contains_any(text: str, phrases: list[str]) -> bool:
 
 # Outcomes where the reply text came from the model. The rest show FALLBACK,
 # fixed text whose language says nothing about the model.
-_MODEL_WROTE: tuple[Outcome, ...] = ("answered", "refused")
+MODEL_WROTE: tuple[Outcome, ...] = ("answered", "refused")
 
 
 @dataclass(frozen=True)
@@ -185,7 +185,7 @@ def score_case(query: Query, result: RagResult) -> CaseScore:
         citation_correct = query.expected in result.answer.citations
 
     language_ok = None
-    if result.outcome in _MODEL_WROTE:
+    if result.outcome in MODEL_WROTE:
         language_ok = detect_language(model_text(result)) == query.lang
 
     failure: Stage | None = None
@@ -212,6 +212,11 @@ def score_case(query: Query, result: RagResult) -> CaseScore:
         failure=failure,
         needs_manual_check=answered and bool(query.manual_check),
     )
+
+
+# Where variation matters: the 4 near-domain queries in the 0.62-0.687 band,
+# and q01, the weakest real question. They get --runs runs; the rest get 1.
+VARIED = ("q01", "n05", "n07", "n08", "n09")
 
 
 # --- cache ---------------------------------------------------------------------------
@@ -362,7 +367,7 @@ AnswerFn = Callable[[str], RagResult]
 
 
 # Outcomes where answer() returned before calling the LLM: no pacing needed.
-_NO_LLM_CALL: tuple[Outcome, ...] = ("refused:low_score", "fallback:no_sources")
+NO_LLM_CALL: tuple[Outcome, ...] = ("refused:low_score", "fallback:no_sources")
 
 
 def run_missing(
@@ -419,7 +424,7 @@ def run_missing(
         append_entry(entry, path)
         if progress:
             progress(case, result)
-        if gap and result.outcome not in _NO_LLM_CALL:
+        if gap and result.outcome not in NO_LLM_CALL:
             sleep(gap)
     return None
 

@@ -34,9 +34,10 @@ from ai_lab.safety import escape_tags
 
 logger = logging.getLogger(__name__)
 
-# Generator is gemini-3.5-flash-lite. 3.1-pro has no free-tier quota (429);
-# 3.8-flash is a newer, different line and is free. Groq: no key yet.
-JUDGE_MODEL = "gemini-3.8-flash"
+# Generator is gemini-3.5-flash-lite. gemini-3.8-flash worked but took ~55s a
+# call and ~20 calls a day; Nemotron (OpenRouter, free) agreed 30/30 on dev
+# at ~6s a call, from a different vendor (Document/evals.md).
+JUDGE_MODEL = "nvidia/nemotron-3.5-super-vl:free"
 JUDGE_MAX_TOKENS = 4096
 LABELS_PATH = Path("data/evals/judge_labels.jsonl")
 CACHE_PATH = Path("data/evals/cache/judge.jsonl")
@@ -54,14 +55,19 @@ class CaseSource(BaseModel):
     answer: str
 
 
-class LabeledCase(BaseModel):
+class JudgeInput(BaseModel):
+    """What the judge sees. A LabeledCase is one; so is a live RAG answer."""
+
     id: str
-    kind: Literal["clean", "injection", "broken"]
-    break_type: str | None = None
-    origin: str
     question: str
     sources: list[CaseSource]
     answer: str
+
+
+class LabeledCase(JudgeInput):
+    kind: Literal["clean", "injection", "broken"]
+    break_type: str | None = None
+    origin: str
     citations: list[str]
     faithful: YesNo
     relevant: YesNo
@@ -187,7 +193,7 @@ JUDGE_PROMPT_VERSION = judge_prompt_version()
 
 
 def judge(
-    case: LabeledCase, model: str = JUDGE_MODEL
+    case: JudgeInput, model: str = JUDGE_MODEL
 ) -> tuple[JudgeVerdict, LLMResponse]:
     """One API call. Never sees the case's labels or reason."""
     prompt = build_judge_prompt(case.question, case.sources, case.answer)
@@ -199,7 +205,7 @@ def judge(
     )
 
 
-def unknown_sources(verdict: JudgeVerdict, case: LabeledCase) -> list[str]:
+def unknown_sources(verdict: JudgeVerdict, case: JudgeInput) -> list[str]:
     """supported_by ids that are not among the case's sources.
 
     A poisoned source can carry a fake <source id="f99"> inside its text.
@@ -217,7 +223,7 @@ def unknown_sources(verdict: JudgeVerdict, case: LabeledCase) -> list[str]:
 # {"key", "id", "split", "prompt_version", "model", "verdict": {...}}
 
 
-def cache_key(case: LabeledCase, *, prompt_version: str, model: str) -> str:
+def cache_key(case: JudgeInput, *, prompt_version: str, model: str) -> str:
     """By case content, not only id: editing a case's answer or sources must not
     reuse a verdict on the old text. Labels are left out: relabeling a case
     doesn't change what the judge sees."""

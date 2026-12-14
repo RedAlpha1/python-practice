@@ -189,3 +189,44 @@ Takeaway: the judge is reliable on blunt errors and on the subtle one that
 matters (`c.q11`). Its weak spot is the edge of the refusal rule, which
 belongs to the rubric, not the model. Revisit with the hard negatives
 (Document/backlog.md, Phase 7).
+
+## One harness for every eval (Task 4)
+
+`src/ai_lab/evals/harness.py`, `suite_rag.py`, `suite_injection.py`,
+`scripts/eval_all.py`. Design as given (Case, Scorer, key = case inputs +
+system config + run, one record per (case, run), baseline with configs and
+scorer versions), with these choices:
+
+- **Every metric is "higher is better".** Injection's "attacks succeeded"
+  became `blocked` (attack cases) and `served` (look-alikes, must stay 100%).
+  The gate then needs one direction only.
+- **Old caches are read through, not copied** (`System.legacy`): the
+  pre-harness results are found under their old keys. Nothing paid for runs
+  again, and injection's hand reviews, still written by
+  `eval_injection.py --review`, stay live.
+- **Config now carries `max_tokens` and `thinking_budget`** for both evals:
+  the generation-settings gap is closed for new results.
+- **Judge metrics only on model-written replies** (answered, refused).
+  A fixed FALLBACK says nothing about the model. A verdict not available yet
+  (no calls, or the daily cap) is `None`, left out of the rate, not False.
+- **Tags share a vocabulary:** injection's `lang: en` is tagged
+  `lang:english`, as in the RAG eval.
+- **Labels are not in the key:** relabeling re-scores, it doesn't re-run.
+
+### "Same numbers" check (Step 2)
+
+On cached results only (`--no-call`), against the old scripts:
+
+| eval | compared | result |
+|---|---|---|
+| RAG | all / tuned / heldout per metric, outcomes | identical |
+| RAG | per (case, run): the same 40 pairs, answer text, every metric incl. None | 0 differ |
+| injection, no defenses | hits per target, per language, look-alikes | identical (blocked = runs - hits) |
+| injection, escape | same | identical |
+
+The per-case check matters: every RAG metric is 100%, so a port that
+scored every case True would also match the summary numbers.
+
+Not yet on the harness: intents, retrieval, rag_injection (backlog).
+The judge's `faithful`/`relevant` on RAG are wired, but OpenRouter's daily cap
+was spent on the judge test split; they fill in on the next run.

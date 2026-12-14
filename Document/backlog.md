@@ -29,6 +29,16 @@ Known issues to fix later, with where they live and when they start to hurt.
   wrong scope. Have a person label them, not the person who wrote the
   rubric (Document/judge-labels.md, Caveat).
 
+- **Not on the harness yet: intents, retrieval, rag_injection.** `eval_all.py`
+  runs RAG and injection only. Port each the same way as `suite_rag.py`: cases
+  via a `to_case`, the old `run`/score functions behind a System and a Scorer,
+  the old cache read through `System.legacy`, then check the numbers equal
+  the old script's, case by case.
+- **The judge scorer gets no pacing from a daily cap.** OpenRouter's free
+  tier is 50 requests a day (`free-models-per-day`). `retry_llm` still retries
+  that 429 twice before `JudgeScorer` gives up for the run. Telling a daily cap
+  from a per-minute one needs the error body, not only the status.
+
 ## RAG (Phase 5)
 
 - **The support line is always Hinglish.** `rag.SUPPORT_LINE` and `rag.FALLBACK`

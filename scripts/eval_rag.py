@@ -18,6 +18,7 @@ from pathlib import Path
 from ai_lab.config import get_settings
 from ai_lab.evals.rag import (
     METRICS,
+    VARIED,
     CacheEntry,
     CaseScore,
     PlannedCase,
@@ -34,9 +35,6 @@ from ai_lab.rag import PROMPT_VERSION, SCORE_THRESHOLD, answer, apply_guard
 
 USAGE_PATH = Path("data/llm_calls.jsonl")
 K = 3
-# Where variation matters: the 4 near-domain queries in the 0.62-0.687 band,
-# and q01, the weakest real question. They get --runs runs; the rest get 1.
-VARIED = ("q01", "n05", "n07", "n08", "n09")
 
 
 def _rate(t: tuple[int, int]) -> str:
