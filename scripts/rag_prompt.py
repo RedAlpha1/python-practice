@@ -1,6 +1,6 @@
 """Print the RAG prompt for one question, with real sources from Postgres.
 
-    uv run python playground/rag_prompt.py "salary kab aayegi?"
+    uv run python scripts/rag_prompt.py "salary kab aayegi?"
 
 One embedding call for an uncached question (cached after); no generation call.
 """
