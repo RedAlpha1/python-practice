@@ -199,6 +199,13 @@ class JudgeScorer:
         self.version = f"{judge_mod.JUDGE_PROMPT_VERSION}@{model}"
         self._cache = judge_mod.load_cache(cache_path)
         self.quota_hit = False  # after one daily-quota 429, stop asking this run
+        # Judge keys that should have a verdict but don't (no calls allowed,
+        # quota, bad output). Their metrics are INCOMPLETE, not "not applicable".
+        self._pending: set[str] = set()
+
+    def pending(self) -> int:
+        """Replies that should have been judged and weren't (yet)."""
+        return len(self._pending)
 
     def _input(self, case: Case, result: RagResult) -> judge_mod.JudgeInput:
         return judge_mod.JudgeInput(
@@ -225,16 +232,19 @@ class JudgeScorer:
         entry = self._cache.get(key)
         if entry is None:
             if not self.allow_calls or self.quota_hit:
+                self._pending.add(key)
                 return none
             try:
                 with call_context(feature="judge_eval", case=ji.id):
                     verdict, _ = self._judge(ji, model=self.model)
             except StructuredOutputError as e:
                 logger.warning("judge output unusable for %s: %s", ji.id, e)
+                self._pending.add(key)
                 return none
             except LLMError as e:
                 logger.warning("judge unavailable for %s: %s", ji.id, e)
                 self.quota_hit = e.status == 429
+                self._pending.add(key)
                 return none
             entry = {
                 "key": key,
@@ -248,5 +258,6 @@ class JudgeScorer:
             rag_eval.append_entry(entry, self.cache_path)
             if self.gap:
                 self._sleep(self.gap)
+        self._pending.discard(key)
         v = judge_mod.verdict_of(entry)
         return {"faithful": v.faithful, "relevant": v.relevant}

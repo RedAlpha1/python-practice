@@ -309,3 +309,66 @@ def test_judge_scorer_calls_once_then_reads_its_cache(tmp_path):
 
     fallback = {**output, "outcome": "refused:low_score"}
     assert s2.score(case, fallback) == {"faithful": None, "relevant": None}
+
+
+# --- INCOMPLETE -------------------------------------------------------------------
+
+
+def test_incomplete_is_neither_pass_nor_fail():
+    [c] = h.compare(base(1.0, 15), {}, incomplete=["rag.answer_correct"])
+    assert c.status == "INCOMPLETE" and not c.failed
+
+
+def test_unfinished_run_makes_every_metric_incomplete(tmp_path):
+    c2 = h.Case("c2", {"q": "z"}, {"want": "a"})
+    e = ev(FakeSystem(legacy={("c1", 0): "a"}), cases=(CASE, c2))
+    rows, planned = h.scored(e, {})
+    assert (len(rows), planned) == (1, 2)
+    assert h.incomplete_metrics(e, rows, planned) == {"fake.right", "fake.na"}
+
+
+def test_scorer_with_pending_values_makes_only_its_metrics_incomplete():
+    class Pending(Exact):
+        name = "judge"
+        metrics: tuple[str, ...] = ("faithful",)
+
+        def pending(self):
+            return 2
+
+    e = h.Eval(FakeSystem(legacy={("c1", 0): "a"}), [CASE], [Exact(), Pending()])
+    rows, planned = h.scored(e, {})
+    assert h.incomplete_metrics(e, rows, planned) == {"fake.faithful"}
+
+
+def test_complete_but_no_applicable_case_is_a_failure():
+    now = h.metric_values({"rag": {"answer_correct": (0, 0)}})  # n=0: not in now
+    [c] = h.compare(base(1.0, 15), now)
+    assert c.status == "FAIL (missing)" and c.failed
+
+
+def test_removed_scorer_is_a_measurement_change():
+    now = meas()
+    del now["rag"]["scorers"]["judge"]
+    [change] = h.measurement_changes(base(1.0, 15), now)
+    assert change.new == "removed"
+    assert change.metrics == ("rag.faithful", "rag.relevant")
+
+
+def test_judge_scorer_counts_pending_until_a_verdict_exists(tmp_path):
+    case = suite_rag.to_case(
+        Query(id="q01", query="q", expected="f05", lang="hinglish")
+    )
+    output = {
+        "outcome": "answered",
+        "answer": {"answerable": True, "answer": "7 tareekh", "citations": ["f05"]},
+        "sources": [{"faq_id": "f05", "question": "q", "answer": "7th", "score": 0.7}],
+        "rejected": None,
+    }
+    scorer = suite_rag.JudgeScorer(
+        "m", allow_calls=False, cache_path=tmp_path / "j.jsonl"
+    )
+    scorer.score(case, output)
+    scorer.score(case, output)  # same reply twice: one pending, not two
+    assert scorer.pending() == 1
+    scorer.score(case, {**output, "outcome": "refused:low_score"})  # not applicable
+    assert scorer.pending() == 1

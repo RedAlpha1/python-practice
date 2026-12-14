@@ -5,7 +5,8 @@ baseline save and compare, and the regression gate.
     uv run python scripts/eval_all.py --no-call        # report from stored results only
     uv run python scripts/eval_all.py --save-baseline  # write data/evals/baseline.json
     uv run python scripts/eval_all.py --baseline       # report + compare with it
-    uv run python scripts/eval_all.py --check          # compare; exit 1 on a regression
+    uv run python scripts/eval_all.py --check          # the gate, exit code:
+        0 pass, 1 regression, 2 refused (measurement changed), 3 incomplete
 
 Results: data/evals/results/<eval>.jsonl, one record per (case, run). Results
 of the pre-harness scripts (eval_rag.py, eval_injection.py) are read through
@@ -108,6 +109,7 @@ def main() -> None:
     results: dict[str, dict[str, h.Rate]] = {}
     configs: dict[str, dict[str, Any]] = {}
     measurements: dict[str, dict[str, Any]] = {}
+    unfinished: set[str] = set()
     for ev in build_evals(args):
         path = h.results_path(ev.name)
         records = h.load_records(path)
@@ -130,7 +132,14 @@ def main() -> None:
             print("    confirmed (scripts/eval_injection.py --review).")
         configs[ev.name] = ev.system.config()
         measurements[ev.name] = h.measurement(ev)
+        unfinished |= h.incomplete_metrics(ev, rows, planned)
 
+    if args.save_baseline and unfinished:
+        print(
+            "\nbaseline NOT saved: incomplete metrics "
+            f"({', '.join(sorted(unfinished))}). Rerun when the quota resets."
+        )
+        sys.exit(3)
     if args.save_baseline:
         h.save_baseline(
             h.make_baseline(results, configs, measurements), args.baseline_path
@@ -174,6 +183,7 @@ def main() -> None:
             h.metric_values(results),
             margins,
             incomparable=[m for c in changes for m in c.metrics],
+            incomplete=unfinished,
         )
         print_comparison(comps)
         failed = [c for c in comps if c.failed]
@@ -187,6 +197,13 @@ def main() -> None:
         if args.check and failed:
             print(f"\nGATE FAILED: {len(failed)} metric(s) below baseline - margin")
             sys.exit(1)
+        incomplete = [c for c in comps if c.comparable and not c.complete]
+        if args.check and incomplete:
+            print(
+                f"\nGATE INCOMPLETE: {len(incomplete)} metric(s) not fully measured "
+                "(quota or pending cases). Rerun to finish; nothing failed so far."
+            )
+            sys.exit(3)
         if args.check:
             print("\ngate passed")
 

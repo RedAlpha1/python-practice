@@ -310,6 +310,20 @@ def scored(ev: Eval, records: dict[str, Record]) -> tuple[list[Scored], int]:
     return out, len(plan)
 
 
+def incomplete_metrics(ev: Eval, rows: Sequence[Scored], planned: int) -> set[str]:
+    """ "eval.metric" names this run did not fully measure. Every metric when
+    some planned (case, run) has no result yet; else the metrics of scorers
+    that report pending values (a scorer may define pending() -> int)."""
+    if len(rows) < planned:
+        return {f"{ev.name}.{m}" for s in ev.scorers for m in s.metrics}
+    out: set[str] = set()
+    for s in ev.scorers:
+        pending = getattr(s, "pending", None)
+        if pending is not None and pending() > 0:
+            out |= {f"{ev.name}.{m}" for m in s.metrics}
+    return out
+
+
 Rate = tuple[int, int]  # (true, applicable)
 
 
@@ -403,19 +417,26 @@ class Comparison:
     # False when the measurement changed (cases, scorer, judge): then the
     # numbers can't be compared, and the gate refuses instead of judging.
     comparable: bool = True
+    # False when this run didn't measure everything: cases still pending
+    # (quota stop) or values a scorer couldn't get (the judge's daily cap).
+    # Not a regression and not a pass: rerun to finish.
+    complete: bool = True
 
     @property
     def failed(self) -> bool:
-        # A metric that vanished (no cases now) fails: a gate must not pass
-        # because the thing it guards stopped being measured.
-        if not self.comparable:
+        if not self.comparable or not self.complete:
             return False
+        # Complete but no applicable case now (e.g. the system stopped
+        # answering, so answer_correct applies nowhere): that is a regression,
+        # and a gate must not pass because its metric stopped being measured.
         return self.now is None or self.now < self.base - self.margin - 1e-9
 
     @property
     def status(self) -> str:
         if not self.comparable:
             return "NOT COMPARABLE"
+        if not self.complete:
+            return "INCOMPLETE"
         if self.now is None:
             return "FAIL (missing)"
         return "FAIL" if self.failed else "ok"
@@ -431,12 +452,14 @@ def compare(
     now: dict[str, dict[str, float | int]],
     margins: dict[str, float] | None = None,
     incomparable: Iterable[str] = (),
+    incomplete: Iterable[str] = (),
 ) -> list[Comparison]:
     """One Comparison per baseline metric. margins: "eval.metric" -> margin;
     missing ones get one case's worth. incomparable: metrics whose
     measurement changed (from measurement_changes)."""
     margins = margins or {}
     blocked = set(incomparable)
+    unfinished = set(incomplete)
     out = []
     for metric, base in sorted(baseline["metrics"].items()):
         n = int(base["n"])
@@ -449,6 +472,7 @@ def compare(
                 margin=margins.get(metric, one_case_margin(n)),
                 n=n,
                 comparable=metric not in blocked,
+                complete=metric not in unfinished,
             )
         )
     return out
@@ -488,6 +512,17 @@ def measurement_changes(
                     tuple(f"{ev_name}.{m}" for m in every),
                 )
             )
+        for name, was in old["scorers"].items():
+            if name not in now["scorers"]:
+                changes.append(
+                    MeasurementChange(
+                        ev_name,
+                        f"scorer {name}",
+                        was["version"],
+                        "removed",
+                        tuple(f"{ev_name}.{m}" for m in was["metrics"]),
+                    )
+                )
         for name, scorer in now["scorers"].items():
             was = old["scorers"].get(name)
             if was is not None and was["version"] != scorer["version"]:

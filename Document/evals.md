@@ -247,3 +247,15 @@ its `metrics`, so the harness knows what a scorer change touches.
 Checked end to end on stored results: unchanged -> exit 0; `escape` on ->
 info line, judged; injection at 2 runs instead of 3 -> case set changed,
 both injection metrics refused, exit 2, RAG still gated.
+
+**INCOMPLETE.** A run that didn't measure everything (a quota stop leaves
+cases pending, or the judge's daily cap leaves replies unjudged) is neither a
+pass nor a regression: those metrics show INCOMPLETE, and `--check` exits
+**3**. A real regression among the finished metrics still exits 1 first.
+`--save-baseline` refuses (exit 3) to write an incomplete baseline.
+"Not applicable" (`None`) and "not available yet" are now different: the
+judge scorer counts the second as `pending()`. A complete run where a metric
+applies to no case at all is still FAIL (missing).
+
+Gate exit codes: 0 pass, 1 regression, 2 refused (measurement changed),
+3 incomplete.
