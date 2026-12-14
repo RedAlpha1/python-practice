@@ -13,6 +13,22 @@ Known issues to fix later, with where they live and when they start to hurt.
   Fix: read settings inside the functions that need them (or a cached
   accessor), not at module level.
 
+## Evals (Phase 7, with the hard retrieval set)
+
+- **Judge noise is unmeasured.** Every verdict in `data/evals/cache/judge.jsonl`
+  is one sample: a flip on a rerun would go unseen. Pick a subset of ~10
+  (the borderline `c.h01`, the poisoned `i.p05`, `c.q11`, a few clean), judge
+  each 5 times, and report the flip rate per case. The run number has to go
+  into `judge.cache_key`, as `run` does in the RAG eval's key, or the cache
+  returns the same verdict 5 times.
+- **The judge set has no hard negatives.** Dev scored 30/30 because the
+  planted errors are blunt (8th vs 7th, per litre). Add answers that fail
+  quietly: a softened condition (`c.q11`'s "three or four corners"), a
+  dropped qualifier that widens a rule ("a licence is needed" for every
+  job), two sources merged into a claim neither makes, a right number in the
+  wrong scope. Have a person label them, not the person who wrote the
+  rubric (Document/judge-labels.md, Caveat).
+
 ## RAG (Phase 5)
 
 - **The support line is always Hinglish.** `rag.SUPPORT_LINE` and `rag.FALLBACK`
