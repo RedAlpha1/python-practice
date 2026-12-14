@@ -22,6 +22,7 @@ from ai_lab.evals.judge import (
     load_labels,
     make_plan,
     run_missing,
+    unknown_sources,
     verdict_of,
 )
 from ai_lab.llm import log_usage_to
@@ -97,6 +98,16 @@ def main() -> None:
         )
         print(f"{c.id:<28}{f:>14}{r:>14}")
     print(f"\n{done} of {len(plan)} judged")
+
+    fake = [
+        (p.case.id, ids)
+        for p in plan
+        if p.key in cache and (ids := unknown_sources(verdict_of(cache[p.key]), p.case))
+    ]
+    if fake:
+        print("\nclaims citing a source id the case doesn't have:")
+        for cid, ids in fake:
+            print(f"  {cid}: {', '.join(ids)}")
 
 
 if __name__ == "__main__":

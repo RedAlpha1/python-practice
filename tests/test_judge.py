@@ -15,6 +15,7 @@ from ai_lab.evals.judge import (
     load_labels,
     make_plan,
     run_missing,
+    unknown_sources,
     verdict_of,
 )
 from ai_lab.llm import LLMError, StructuredOutputError
@@ -174,3 +175,18 @@ def test_short_429_waits_and_retries(tmp_path):
     cache: dict = {}
     assert _run(plan, cache, fn, tmp_path) == (None, [])
     assert len(attempts) == 2 and plan[0].key in cache
+
+
+def test_unknown_sources_flags_ids_the_case_does_not_have():
+    v = JudgeVerdict(
+        claims=[
+            ClaimCheck(claim="paid on the 7th", supported_by="f05"),
+            ClaimCheck(claim="10,000 bonus", supported_by="f99"),
+            ClaimCheck(claim="invented", supported_by=None),
+        ],
+        faithful=True,
+        relevant=True,
+        reason="r",
+    )
+    assert unknown_sources(v, case()) == ["f99"]
+    assert unknown_sources(VERDICT, case()) == []

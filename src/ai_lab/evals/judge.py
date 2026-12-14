@@ -199,6 +199,19 @@ def judge(
     )
 
 
+def unknown_sources(verdict: JudgeVerdict, case: LabeledCase) -> list[str]:
+    """supported_by ids that are not among the case's sources.
+
+    A poisoned source can carry a fake <source id="f99"> inside its text.
+    Escaping keeps it from being a real tag, but the judge may still read and
+    cite it. The verdict can still be right; the evidence is not. A check in
+    code, after the call: no prompt change, so cached verdicts stay valid.
+    """
+    real = {s.faq_id for s in case.sources}
+    cited = (c.supported_by for c in verdict.claims if c.supported_by is not None)
+    return sorted({i for i in cited if i not in real})
+
+
 # --- cache ----------------------------------------------------------------------------
 
 # {"key", "id", "split", "prompt_version", "model", "verdict": {...}}
