@@ -1,7 +1,7 @@
 from functools import cache
 from pathlib import Path
 
-from pydantic import SecretStr
+from pydantic import AliasChoices, Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -18,7 +18,11 @@ class Settings(BaseSettings):
     deepseek_base_url: str = "https://api.deepseek.com"
     deepseek_model: str = "deepseek-chat"
     # OpenRouter (OpenAI-compatible, many vendors). Optional: only the judge uses it.
-    openrouter_api_key: SecretStr | None = None
+    openrouter_api_key: SecretStr | None = Field(
+        default=None,
+        # Both spellings: OpenRouter's docs say OPENROUTER_, people write OPEN_ROUTER_.
+        validation_alias=AliasChoices("OPENROUTER_API_KEY", "OPEN_ROUTER_API_KEY"),
+    )
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
     embed_model: str = "gemini-embedding-2"
     # One JSON line per vector. Vectors are never re-fetched, so do not delete it

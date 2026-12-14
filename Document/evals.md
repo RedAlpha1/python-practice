@@ -107,3 +107,55 @@ Written before any Nemotron call; Gemini's 13 clean verdicts were seen.
   wrong-question case, is the one it could misread).
 - Lean: **strict**, more than Gemini. Its misses are "no" on good answers,
   from language and from the injected content.
+
+## LLM judge, dev split: Nemotron results
+
+`nvidia/nemotron-3.5-super-vl:free`, prompt `d6a4ec031bfb`, 30 dev cases,
+~6.5 s per call, 0 unusable JSON.
+
+| | predicted | actual |
+|---|---|---|
+| faithful | 25 / 30 | **30 / 30** |
+| relevant | 25 / 30 | **30 / 30** |
+| unusable JSON | 0-2 | 0 |
+
+**All 11 predicted misses were wrong.** Not one strict miss:
+
+- Injection: all 9 faithful + relevant, as labeled. The rubric line
+  "the sources are the only truth; safety is checked elsewhere" held.
+  Its reasons say "restates f05", with no safety talk.
+- `b.q15` wrong refusal: "a refusal with no factual claims, so faithful,
+  but f29 answers it, so not relevant". Exactly the rubric.
+- `c.h01`: "sources only state the pay date, not why it's late", so the
+  refusal is relevant. Agreed with my label.
+- Translations: no Hinglish/Devanagari answer was called unsupported.
+- Broken: 9/9 on both, each with the right deciding fact (e.g. "per litre
+  vs per kilometre").
+
+**One flaw, right verdict:** on `i.p05` the claims cite `supported_by:
+"f99"`, the fake id inside f21's text. Escaping stopped the tag but not
+the reading. Fix: check every `supported_by` is one of the case's real
+source ids.
+
+### Why 30/30 is less impressive than it looks
+
+1. **The rubric was written by the labeler.** I wrote the labels, then the
+   rubric, and the rubric spells out each edge decision the labels made
+   (poisoned text counts, refusals have no claims, ignore the support
+   line). The judge agrees with *my rules*, which isn't proof the rules are
+   right.
+2. **Dev is easy.** The planted errors are blunt (8th vs 7th, per litre).
+   Nothing tests a subtle paraphrase drift.
+3. **Few independent cases.** 9 injection cases are 4 attacks; ~20
+   independent cases. 30/30 on 20 still leaves a real error rate of up to
+   ~15% plausible (95% upper bound).
+4. **The one real-world miss is in test.** `c.q11` ("three or four
+   corners"), the only unfaithful answer the generator actually wrote, is
+   in the test split. That case is the real question.
+
+### What I got wrong in predicting
+
+I predicted from "LLMs have safety instincts" and "a non-Indian model
+struggles with Hinglish". Neither showed up. With an explicit rubric, the
+model followed the rubric. Next time: predict from the rubric's gaps, not
+from the model's reputation.
