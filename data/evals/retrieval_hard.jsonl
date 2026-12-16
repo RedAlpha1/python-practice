@@ -16,7 +16,7 @@
 {"id": "x23", "query": "festival pe kuch extra milta h", "expected": "f21", "kind": "rare_term", "split": "test", "lang": "hinglish", "note": "festivals appear only in f21's answer; its question says incentives/bonuses"}
 {"id": "x24", "query": "1800 wala number lagta hi nahi", "expected": "f29", "kind": "rare_term", "split": "test", "lang": "hinglish", "note": "1800 number is in f29's answer; 'number' pulls toward f19 (change phone number)"}
 {"id": "x35", "query": "30 din ho gaye ab bhi mera data dikh raha", "expected": "f17", "kind": "rare_term", "split": "dev", "lang": "hinglish", "note": "'within 30 days' is in f17's answer; query never says delete or account"}
-{"id": "x36", "query": "photo dhundli aa rahi hai to chalega?", "expected": "f04", "kind": "rare_term", "split": "dev", "lang": "hinglish", "note": "dhundli = blurry, in f04's answer only in English; f03 competes on 'photo'"}
+{"id": "x36", "query": "photo dhundli aa rahi hai to chalega?", "expected": "f04", "kind": "messy", "split": "dev", "lang": "hinglish", "note": "dhundli = blurry, in f04's answer only in English; f03 competes on 'photo'"}
 {"id": "x37", "query": "3 baje wali shift milegi?", "expected": "f15", "kind": "rare_term", "split": "dev", "lang": "hinglish", "note": "3 PM evening shift is in f15's answer"}
 {"id": "x38", "query": "Marathi mein chalta hai kya", "expected": "f20", "kind": "rare_term", "split": "test", "lang": "hinglish", "note": "Marathi appears only in f20's answer; its question says Hindi"}
 {"id": "x11", "query": "otp", "expected": "f18", "kind": "messy", "split": "dev", "lang": "english"}
