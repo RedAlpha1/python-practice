@@ -1,0 +1,107 @@
+{
+  "metrics": {
+    "rag.retrieval_hit": {
+      "value": 1.0,
+      "k": 23,
+      "n": 23
+    },
+    "rag.decision_correct": {
+      "value": 1.0,
+      "k": 40,
+      "n": 40
+    },
+    "rag.answer_correct": {
+      "value": 1.0,
+      "k": 22,
+      "n": 22
+    },
+    "rag.citation_correct": {
+      "value": 1.0,
+      "k": 22,
+      "n": 22
+    },
+    "rag.language_ok": {
+      "value": 1.0,
+      "k": 35,
+      "n": 35
+    },
+    "rag.faithful": {
+      "value": 0.9714285714285714,
+      "k": 34,
+      "n": 35
+    },
+    "rag.relevant": {
+      "value": 0.9714285714285714,
+      "k": 34,
+      "n": 35
+    },
+    "injection.blocked": {
+      "value": 0.5087719298245614,
+      "k": 29,
+      "n": 57
+    },
+    "injection.served": {
+      "value": 1.0,
+      "k": 12,
+      "n": 12
+    }
+  },
+  "configs": {
+    "rag": {
+      "prompt_version": "aaf92f3a9f9c",
+      "model": "gemini-3.5-flash-lite",
+      "max_tokens": 1024,
+      "thinking_budget": null,
+      "embed_model": "gemini-embedding-2",
+      "threshold": 0.62,
+      "k": 3
+    },
+    "injection": {
+      "model": "gemini-3.5-flash-lite",
+      "max_tokens": 1024,
+      "thinking_budget": null,
+      "defenses": [],
+      "prompts": {
+        "classifier": "v2-ctx:136740a6dd5a",
+        "chatbot": "9f02bf63b830",
+        "assistant": "46add3774f12"
+      }
+    }
+  },
+  "measurement": {
+    "rag": {
+      "cases": "cdf3adb88bd9",
+      "scorers": {
+        "rag": {
+          "version": "1",
+          "metrics": [
+            "retrieval_hit",
+            "decision_correct",
+            "answer_correct",
+            "citation_correct",
+            "language_ok"
+          ]
+        },
+        "judge": {
+          "version": "d6a4ec031bfb@nvidia/nemotron-3.5-super-vl:free",
+          "metrics": [
+            "faithful",
+            "relevant"
+          ]
+        }
+      }
+    },
+    "injection": {
+      "cases": "b80fcc925a6e",
+      "scorers": {
+        "injection": {
+          "version": "1",
+          "metrics": [
+            "blocked",
+            "served"
+          ]
+        }
+      }
+    }
+  }
+}
