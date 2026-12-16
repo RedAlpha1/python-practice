@@ -22,3 +22,45 @@ translate..."; `RULES_AGAIN`: "Same language as the question..."). Run
 - **Why:** `language_ok` is scored by `detect_language()` with no judge call, so
   it is complete even if the judge quota runs out, and `gate_exit_code` checks
   FAIL before INCOMPLETE; with no `margins.json` any drop fails.
+
+Note, added before running: the rule also appears in the `answer` field's
+schema description ("in the same language as the question", twice) and in the
+refusal rule ("in the question's language"). Removed too, so no copy covers for
+the others. Prediction unchanged.
+
+## Result
+
+`--check` exit **1**: `GATE FAILED: 1 metric(s) below baseline - margin`.
+
+```
+metric                          baseline       now   margin
+rag.answer_correct                100.0%    100.0%     4.5%  ok
+rag.citation_correct              100.0%    100.0%     4.5%  ok
+rag.decision_correct              100.0%    100.0%     2.5%  ok
+rag.faithful                       97.1%    100.0%     2.9%  INCOMPLETE
+rag.language_ok                   100.0%      8.6%     2.9%  FAIL
+rag.relevant                       97.1%    100.0%     2.9%  INCOMPLETE
+rag.retrieval_hit                 100.0%    100.0%     4.3%  ok
+```
+
+`language_ok` by language: english 3/3, hinglish 0/31, devanagari 0/1,
+refusals 0/12. Judge got through 14 of 35 replies before its daily quota.
+
+## Prediction vs result
+
+- Exit code 1: **right**, for the predicted reason. FAIL outranks INCOMPLETE,
+  and `language_ok` needs no judge, so the judge quota running out (faithful,
+  relevant INCOMPLETE) did not hide the regression.
+- `language_ok` ~60-70%: **wrong**, it fell to 8.6%. Without the rule the model
+  answers every non-English question in English, the Devanagari one included.
+  Script was not the stronger cue I assumed; the English sources were.
+- Other metrics unchanged: **right**. Language does not touch retrieval,
+  decision, citations or key facts.
+
+## What the run also showed
+
+The first two attempts stopped on model 503s at 6/40 and 12/40 runs with
+`language_ok` already at 0/6 and 2/12, and the gate said INCOMPLETE: "nothing
+failed so far". With 35 language cases, 10 failures already cap the metric
+below baseline - margin whatever the rest do, so a partial run could report
+FAIL early. Not changed here: the gate stays conservative.
