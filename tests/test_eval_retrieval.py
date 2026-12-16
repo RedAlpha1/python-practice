@@ -224,3 +224,12 @@ def test_score_counts_a_two_topic_hit_on_any_needed_faq():
 
     assert s["recall@1"] == 1.0
     assert s["mrr"] == 1.0
+
+
+def test_hard_set_has_enough_answerable_queries_per_kind_and_split():
+    hard = [q for q in E.load_queries(E.HARD_QUERIES_PATH) if q.expected is not None]
+    for kind in ("rare_term", "messy", "two_topic", "near_dup"):
+        dev = [q for q in hard if q.kind == kind and q.split == "dev"]
+        test = [q for q in hard if q.kind == kind and q.split == "test"]
+        assert len(dev) >= 4, (kind, "dev")
+        assert len(test) >= 2, (kind, "test")
