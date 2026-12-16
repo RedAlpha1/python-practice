@@ -141,6 +141,12 @@ def rank_of(expected: str, ranking: list[str]) -> int | None:
     return ranking.index(expected) + 1 if expected in ranking else None
 
 
+def best_rank(ids: list[str], ranking: list[str]) -> int | None:
+    """Best 1-based position among ids, None if none is ranked."""
+    ranks = [r for r in (rank_of(i, ranking) for i in ids) if r is not None]
+    return min(ranks, default=None)
+
+
 def margin(expected: str, hits: list[tuple[str, float]]) -> float:
     """Expected FAQ's score minus the best wrong one's. Negative = it lost.
 
@@ -173,9 +179,14 @@ def best_threshold(
 
 
 def score(queries: list[Query], rankings: list[list[str]]) -> dict[str, float]:
-    """Ranking quality over answerable queries only."""
+    """Ranking quality over answerable queries only.
+
+    A query's rank is its best-placed needed FAQ: expected or any `also` id. For
+    two-topic queries which FAQ went in `expected` is arbitrary; both@3 checks
+    that all of them made it.
+    """
     ranks = [
-        rank_of(q.expected, r)
+        best_rank([q.expected, *q.also], r)
         for q, r in zip(queries, rankings, strict=True)
         if q.expected is not None
     ]

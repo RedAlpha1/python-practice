@@ -214,3 +214,13 @@ def test_both_at_k_needs_expected_and_every_also_in_top_k():
 def test_both_at_k_ignores_other_kinds_and_is_none_without_two_topic():
     q = E.Query(id="t", query="q", expected="f05", lang="en", kind="messy")
     assert E.both_at_k([q], [["f05"]]) is None
+
+
+def test_score_counts_a_two_topic_hit_on_any_needed_faq():
+    q = E.Query(
+        id="t", query="q", expected="f10", lang="en", kind="two_topic", also=["f02"]
+    )
+    s = E.score([q], [["f02", "f10", "f11"]])  # `also` first, expected second
+
+    assert s["recall@1"] == 1.0
+    assert s["mrr"] == 1.0
