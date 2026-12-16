@@ -61,6 +61,6 @@ refusals 0/12. Judge got through 14 of 35 replies before its daily quota.
 
 The first two attempts stopped on model 503s at 6/40 and 12/40 runs with
 `language_ok` already at 0/6 and 2/12, and the gate said INCOMPLETE: "nothing
-failed so far". With 35 language cases, 10 failures already cap the metric
+failed so far". With 35 language cases and a 2.9% margin, 2 failures already cap the metric
 below baseline - margin whatever the rest do, so a partial run could report
 FAIL early. Not changed here: the gate stays conservative.
