@@ -2,6 +2,8 @@
 
     uv run python scripts/eval_retrieval.py                 # with prefixes
     uv run python scripts/eval_retrieval.py --no-prefixes   # Task 4
+    uv run python scripts/eval_retrieval.py --set hard      # Phase 7, dev split
+    uv run python scripts/eval_retrieval.py --set hard --split test   # end of phase only
 
 Embeddings come from embed(), so they are cached: a rerun makes no API calls.
 """
@@ -9,9 +11,11 @@ Embeddings come from embed(), so they are cached: a rerun makes no API calls.
 import argparse
 
 from ai_lab.evals.retrieval import (
+    HARD_QUERIES_PATH,
     K,
     Query,
     best_threshold,
+    both_at_k,
     keyword_rank,
     load_queries,
     margin,
@@ -26,8 +30,18 @@ from ai_lab.vectors import search
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--no-prefixes", action="store_true")
+    parser.add_argument("--set", choices=["main", "hard"], default="main")
+    parser.add_argument(
+        "--split",
+        choices=["dev", "test", "all"],
+        default="dev",
+        help="hard set only. test is for the end of the phase: don't tune on it",
+    )
     args = parser.parse_args()
     prefixed = not args.no_prefixes
+    if args.set == "hard":
+        main_hard(prefixed, args.split)
+        return
 
     faqs = load_faqs()
     everything = load_queries()
@@ -73,6 +87,69 @@ def main() -> None:
         )
 
     report_no_answer(queries, emb_hits, no_answer, faqs, prefixed)
+
+
+def main_hard(prefixed: bool, split: str) -> None:
+    """Phase 7 hard set: recall@1/@3 and MRR per kind, plus both@3 for two-topic."""
+    faqs = load_faqs()
+    ids = [f.id for f in faqs]
+    hard = load_queries(HARD_QUERIES_PATH)
+    if split != "all":
+        hard = [q for q in hard if q.split == split]
+
+    doc_vecs = embed([f.text for f in faqs], kind="document", prefixed=prefixed)
+    vecs = embed([q.query for q in hard], kind="query", prefixed=prefixed)
+    hits = [[(ids[i], s) for i, s in search(v, doc_vecs, k=len(faqs))] for v in vecs]
+    methods = {
+        "keywords": [keyword_rank(q.query, faqs) for q in hard],
+        "embeddings" + ("" if prefixed else " (no prefixes)"): [
+            [i for i, _ in h] for h in hits
+        ],
+    }
+
+    print(f"hard set, split={split}: {len(hard)} queries")
+    print(
+        f"\n{'kind':<11}{'n':>3}  {'method':<26}{'recall@1':>9}{'recall@3':>9}"
+        f"{'mrr':>7}{'both@3':>8}"
+    )
+    kinds = sorted({q.kind for q in hard if q.kind}) + ["all"]
+    for kind in kinds:
+        idx = [
+            i
+            for i, q in enumerate(hard)
+            if q.expected is not None and kind in ("all", q.kind)
+        ]
+        if not idx:
+            continue
+        qs = [hard[i] for i in idx]
+        for name, rankings in methods.items():
+            rs = [rankings[i] for i in idx]
+            s = score(qs, rs)
+            both = both_at_k(qs, rs)
+            both_s = f"{both:8.2f}" if both is not None else f"{'':8}"
+            print(
+                f"{kind:<11}{len(qs):>3}  {name:<26}{s['recall@1']:9.2f}"
+                f"{s['recall@3']:9.2f}{s['mrr']:7.2f}{both_s}"
+            )
+
+    emb = list(methods.values())[1]
+    kw = methods["keywords"]
+    print(
+        f"\n{'id':<4} {'kind':<10} {'split':<5} {'exp':<4} {'kw':>3} {'emb':>3}"
+        f"  {'also@emb':<10}{'top':>6}  emb top 3"
+    )
+    for q, k, e, h in zip(hard, kw, emb, hits, strict=True):
+        also = " ".join(f"{a}:{rank_of(a, e)}" for a in q.also)
+        if q.expected is None:  # no FAQ answers it: the top score is what matters
+            exp, rk, re_, flag = "-", "-", "-", "  (should refuse)"
+        else:
+            exp, rk, re_ = q.expected, rank_of(q.expected, k), rank_of(q.expected, e)
+            solved = {q.expected, *q.also} <= set(e[:K]) if q.also else re_ == 1
+            flag = "" if solved else "  <-"
+        print(
+            f"{q.id:<4} {q.kind or '':<10} {q.split or '':<5} {exp:<4} {rk!s:>3} "
+            f"{re_!s:>3}  {also:<10}{h[0][1]:6.3f}  {' '.join(e[:K])}{flag}"
+        )
 
 
 def report_no_answer(

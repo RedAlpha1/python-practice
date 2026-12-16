@@ -1,0 +1,20 @@
+{"id": "x01", "query": "bike nahi hai aur documents kya chahiye", "expected": "f10", "also": ["f02"], "kind": "two_topic", "split": "dev", "lang": "hinglish"}
+{"id": "x02", "query": "salary kitni milegi or kab milegi", "expected": "f06", "also": ["f05"], "kind": "two_topic", "split": "dev", "lang": "hinglish", "note": "amount (f06) + date (f05)"}
+{"id": "x03", "query": "naya number lena hai par purane pe otp hi nahi aa raha", "expected": "f19", "also": ["f18"], "kind": "two_topic", "split": "test", "lang": "hinglish", "note": "change number (f19) + OTP not coming (f18); f19's answer mentions OTP but only for verifying the new number"}
+{"id": "x04", "query": "training milti hai kya? aur shift kitne baje se hai", "expected": "f25", "also": ["f15"], "kind": "two_topic", "split": "test", "lang": "hinglish"}
+{"id": "x05", "query": "pune se indore shift ho raha hu wahan kaam hai kya, city kaise change kare", "expected": "f09", "also": ["f08"], "kind": "two_topic", "split": "test", "lang": "hinglish", "note": "f09 answers 'is there work in Indore' (no, by its list); f08 answers how to change city"}
+{"id": "x06", "query": "UAN number kahan milega", "expected": null, "kind": "rare_term", "split": "dev", "lang": "hinglish", "note": "no FAQ mentions UAN or PF; should refuse"}
+{"id": "x07", "query": "IFSC galat daal diya tha ab kya karu", "expected": "f24", "kind": "rare_term", "split": "dev", "lang": "hinglish", "note": "IFSC appears only in f24's answer"}
+{"id": "x08", "query": "PAN card zaroori hai kya", "expected": "f02", "kind": "rare_term", "split": "dev", "lang": "hinglish", "note": "PAN appears only in f02's answer"}
+{"id": "x09", "query": "SOS button kaha hai", "expected": "f27", "kind": "rare_term", "split": "test", "lang": "hinglish", "note": "SOS appears only in f27's answer (jobs for women), not its question"}
+{"id": "x10", "query": "aadhar ki photo 5mb se jyada hai", "expected": "f04", "kind": "rare_term", "split": "test", "lang": "hinglish", "note": "5 MB limit is in f04's answer; f03 competes on 'aadhar photo'"}
+{"id": "x11", "query": "otp", "expected": "f18", "kind": "messy", "split": "dev", "lang": "english"}
+{"id": "x12", "query": "slry kb aygi", "expected": "f05", "kind": "messy", "split": "dev", "lang": "hinglish"}
+{"id": "x13", "query": "licnce chaiye kya delivry ke liye", "expected": "f11", "kind": "messy", "split": "dev", "lang": "hinglish", "note": "f10, f26 and f02 also mention the licence; f11 is the one about it"}
+{"id": "x14", "query": "joinig fee??", "expected": "f07", "kind": "messy", "split": "test", "lang": "english"}
+{"id": "x15", "query": "chuti kitni", "expected": "f30", "kind": "messy", "split": "test", "lang": "hinglish", "note": "chuti = chhutti, leave"}
+{"id": "x16", "query": "account mein paise nahi aaye", "expected": "f05", "kind": "near_dup", "split": "dev", "lang": "hinglish", "note": "f05 (pay date) vs f24 (bank details); user hasn't said they changed account, so f05"}
+{"id": "x17", "query": "zyada order karne pe extra paisa milta h kya", "expected": "f21", "kind": "near_dup", "split": "dev", "lang": "hinglish", "note": "f21 (bonus for order target) vs f06 (salary range depends on orders)"}
+{"id": "x18", "query": "salary dusre account me chahiye ab", "expected": "f24", "kind": "near_dup", "split": "test", "lang": "hinglish", "note": "f24 vs f05; wants pay to a different account = update bank details"}
+{"id": "x19", "query": "लखनऊ में काम मिलेगा?", "expected": "f09", "kind": "near_dup", "split": "test", "lang": "devanagari", "note": "f09 (which cities) vs f08 (change city); asks about availability, so f09"}
+{"id": "x20", "query": "purana number band ho gaya, account delete karke naya bana lu?", "expected": "f19", "kind": "near_dup", "split": "test", "lang": "hinglish", "note": "f19 vs f17; the real need is a new phone number, delete is the user's workaround"}

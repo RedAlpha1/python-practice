@@ -10,11 +10,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, model_validator
 
 from ai_lab.faq import Faq, load_jsonl
 
 QUERIES_PATH = Path("data/evals/retrieval.jsonl")
+# Phase 7 hard set. Separate file so the old set stays comparable across phases.
+HARD_QUERIES_PATH = Path("data/evals/retrieval_hard.jsonl")
 K = 3
 
 # Words that match everywhere and say nothing about the topic.
@@ -101,6 +103,18 @@ class Query(BaseModel):
     acceptable: list[Literal["answered", "refused"]] | None = None
     # What a string check can't verify; a human (later an LLM judge) reads it.
     manual_check: str = ""
+    # Hard set only (None/[] on the old set). kind: the failure type the query
+    # targets. also: the second FAQ a two-topic query needs. split: dev is
+    # tuned on, test is looked at only at the end of the phase.
+    kind: Literal["rare_term", "messy", "two_topic", "near_dup"] | None = None
+    also: list[str] = []
+    split: Literal["dev", "test"] | None = None
+
+    @model_validator(mode="after")
+    def _also_iff_two_topic(self) -> "Query":
+        if bool(self.also) != (self.kind == "two_topic"):
+            raise ValueError(f"{self.id}: `also` is set exactly when kind is two_topic")
+        return self
 
 
 def load_queries(path: Path = QUERIES_PATH) -> list[Query]:
@@ -171,6 +185,20 @@ def score(queries: list[Query], rankings: list[list[str]]) -> dict[str, float]:
         f"recall@{K}": sum(r is not None and r <= K for r in ranks) / n,
         "mrr": sum(1 / r for r in ranks if r is not None) / n,
     }
+
+
+def both_at_k(queries: list[Query], rankings: list[list[str]]) -> float | None:
+    """Share of two-topic queries with expected AND every `also` id in the top K.
+
+    score() checks only `expected`, so it counts a two-topic query as solved when
+    half the needed context is missing. None when there are no two-topic queries.
+    """
+    hits = [
+        {q.expected, *q.also} <= set(r[:K])
+        for q, r in zip(queries, rankings, strict=True)
+        if q.kind == "two_topic"
+    ]
+    return sum(hits) / len(hits) if hits else None
 
 
 @dataclass(frozen=True)
