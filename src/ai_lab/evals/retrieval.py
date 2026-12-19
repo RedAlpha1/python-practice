@@ -136,6 +136,28 @@ def keyword_rank(query: str, faqs: list[Faq]) -> list[str]:
     return [faqs[i].id for i in order]
 
 
+RRF_K = 60  # the constant from the RRF paper (Cormack et al. 2009)
+
+
+def rrf(rankings: list[list[str]], k: int = RRF_K) -> list[str]:
+    """Reciprocal rank fusion: merge rankings by summing 1 / (k + rank) per id.
+
+    Uses ranks only, never scores, so keyword overlap (0-1 share of words) and
+    cosine (0.6-0.8 here) need no common scale. An id missing from a ranking
+    gets nothing from it. Bigger k flattens the curve: agreement between rankings
+    counts more than one first place. Ties keep first-seen order.
+    """
+    if k < 0:
+        raise ValueError(f"k must be >= 0, got {k}")
+    scores: dict[str, float] = {}  # dicts keep insertion order: first seen first
+    for ranking in rankings:
+        if len(set(ranking)) != len(ranking):
+            raise ValueError(f"an id appears twice in one ranking: {ranking}")
+        for rank, id_ in enumerate(ranking, start=1):
+            scores[id_] = scores.get(id_, 0.0) + 1 / (k + rank)
+    return sorted(scores, key=lambda i: -scores[i])  # stable: ties keep order
+
+
 def rank_of(expected: str, ranking: list[str]) -> int | None:
     """1-based position of the expected id, None if absent."""
     return ranking.index(expected) + 1 if expected in ranking else None

@@ -94,6 +94,48 @@ def test_keyword_rank_ties_keep_faq_order():
     assert E.keyword_rank("zzz", faqs) == ["a", "b"]
 
 
+def test_rrf_sums_one_over_k_plus_rank():
+    # a: 1/(60+1) + 1/(60+3); b: 1/(60+2) + 1/(60+1); c: 1/(60+3) + 1/(60+2)
+    assert E.rrf([["a", "b", "c"], ["b", "c", "a"]]) == ["b", "a", "c"]
+
+
+def test_rrf_agreement_beats_one_first_place():
+    # x is 1st once and absent from the other; y is 2nd in both. 2/62 > 1/61.
+    assert E.rrf([["x", "y"], ["z", "y"]])[0] == "y"
+
+
+def test_rrf_id_missing_from_a_ranking_gets_nothing_from_it():
+    assert E.rrf([["a", "b"], ["a"]]) == ["a", "b"]
+
+
+def test_rrf_ties_keep_first_seen_order():
+    # a and b swap places: equal scores, a was seen first.
+    assert E.rrf([["a", "b"], ["b", "a"]]) == ["a", "b"]
+
+
+def test_rrf_k_decides_one_first_place_vs_two_thirds():
+    rankings = [["x", "a", "y"], ["z", "b", "y"]]
+    # k=60: y 2/63 = 0.032 beats x 1/61 = 0.016. k=0: x 1/1 beats y 2/3.
+    assert E.rrf(rankings)[0] == "y"
+    assert E.rrf(rankings, k=0)[0] == "x"
+
+
+def test_rrf_one_ranking_is_unchanged():
+    assert E.rrf([["c", "a", "b"]]) == ["c", "a", "b"]
+
+
+def test_rrf_empty():
+    assert E.rrf([]) == []
+    assert E.rrf([[], []]) == []
+
+
+def test_rrf_rejects_negative_k_and_duplicate_ids():
+    with pytest.raises(ValueError, match="k"):
+        E.rrf([["a"]], k=-1)
+    with pytest.raises(ValueError, match="twice"):
+        E.rrf([["a", "a"]])
+
+
 def test_score_recall_and_mrr():
     queries = [query("a"), query("b"), query("c")]
     rankings = [["a", "x", "y"], ["x", "x2", "b"], ["x", "y", "z", "c"]]
