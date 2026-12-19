@@ -4,15 +4,25 @@
     uv run python scripts/eval_retrieval.py --no-prefixes   # Task 4
     uv run python scripts/eval_retrieval.py --set hard      # Phase 7, dev split
     uv run python scripts/eval_retrieval.py --set hard --split test   # end of phase only
+    uv run python scripts/eval_retrieval.py --set hard --fts-config english
+
+--set hard also runs the Postgres methods (fts_pg, hybrid_pg) when the database
+is up: docker compose up -d && uv run python scripts/migrate.py
 
 Embeddings come from embed(), so they are cached: a rerun makes no API calls.
 """
 
 import argparse
+import statistics
+import time
+from collections.abc import Callable
 
+import numpy as np
+import psycopg
+
+from ai_lab.db import connect
 from ai_lab.evals.retrieval import (
     HARD_QUERIES_PATH,
-    RRF_TOP_N,
     K,
     Query,
     best_threshold,
@@ -22,11 +32,12 @@ from ai_lab.evals.retrieval import (
     load_queries,
     margin,
     rank_of,
-    rrf,
     score,
 )
 from ai_lab.faq import Faq, load_faqs
+from ai_lab.fusion import RRF_TOP_N, rrf
 from ai_lab.llm import embed
+from ai_lab.pg_search import FTS_CONFIGS, hybrid_search_pg, keyword_search_pg
 from ai_lab.vectors import search
 
 
@@ -40,10 +51,16 @@ def main() -> None:
         default="dev",
         help="hard set only. test is for the end of the phase: don't tune on it",
     )
+    parser.add_argument(
+        "--fts-config",
+        choices=sorted(FTS_CONFIGS),
+        default="simple",
+        help="hard set only: text-search config for fts_pg and hybrid_pg",
+    )
     args = parser.parse_args()
     prefixed = not args.no_prefixes
     if args.set == "hard":
-        main_hard(prefixed, args.split)
+        main_hard(prefixed, args.split, args.fts_config)
         return
 
     faqs = load_faqs()
@@ -92,31 +109,70 @@ def main() -> None:
     report_no_answer(queries, emb_hits, no_answer, faqs, prefixed)
 
 
-def main_hard(prefixed: bool, split: str) -> None:
-    """Phase 7 hard set: recall@1/@3 and MRR per kind, plus both@3 for two-topic."""
+def timed[T](
+    fn: Callable[[int], T], n: int, warmup: bool = True
+) -> tuple[list[T], list[float]]:
+    """fn(i) for i in range(n), with each call's wall time in ms.
+
+    warmup: one untimed call first, so first-use costs (a cold plan cache, lazy
+    imports) don't land on query 0.
+    """
+    if warmup and n:
+        fn(0)
+    out: list[T] = []
+    ms: list[float] = []
+    for i in range(n):
+        t = time.perf_counter()
+        out.append(fn(i))
+        ms.append((time.perf_counter() - t) * 1000)
+    return out, ms
+
+
+def main_hard(prefixed: bool, split: str, fts_config: str) -> None:
+    """Phase 7 hard set: recall@1/@3 and MRR per kind, plus both@3 for two-topic.
+
+    Latency is per query, retrieval only: query embeddings come from the cache,
+    so the embed API call every method except keywords needs in production is
+    not in the numbers.
+    """
     faqs = load_faqs()
     ids = [f.id for f in faqs]
+    n_faqs = len(faqs)
     hard = load_queries(HARD_QUERIES_PATH)
     if split != "all":
         hard = [q for q in hard if q.split == split]
+    n = len(hard)
 
     doc_vecs = embed([f.text for f in faqs], kind="document", prefixed=prefixed)
+    doc_matrix = np.asarray(doc_vecs)  # stacked once, as a server would at startup
     vecs = embed([q.query for q in hard], kind="query", prefixed=prefixed)
-    hits = [[(ids[i], s) for i, s in search(v, doc_vecs, k=len(faqs))] for v in vecs]
-    kw = [keyword_rank(q.query, faqs) for q in hard]
-    emb = [[i for i, _ in h] for h in hits]
+    hits = [[(ids[i], s) for i, s in search(v, doc_matrix, k=n_faqs)] for v in vecs]
+
+    def emb_rank(i: int) -> list[str]:
+        return [ids[j] for j, _ in search(vecs[i], doc_matrix, k=n_faqs)]
+
+    kw, kw_ms = timed(lambda i: keyword_rank(hard[i].query, faqs), n)
+    emb, emb_ms = timed(emb_rank, n)
     # naive: full rankings, zero-overlap FAQs in file order. Kept as the before.
-    naive = [rrf([k, e]) for k, e in zip(kw, emb, strict=True)]
-    fused = [
-        rrf([keyword_matches(q.query, faqs), e], top_n=RRF_TOP_N)
-        for q, e in zip(hard, emb, strict=True)
-    ]
+    naive, naive_ms = timed(
+        lambda i: rrf([keyword_rank(hard[i].query, faqs), emb_rank(i)]), n
+    )
+    fused, fused_ms = timed(
+        lambda i: rrf(
+            [keyword_matches(hard[i].query, faqs), emb_rank(i)], top_n=RRF_TOP_N
+        ),
+        n,
+    )
     methods = {
-        "keywords": kw,
-        "embeddings" + ("" if prefixed else " (no prefixes)"): emb,
-        "rrf naive": naive,
-        f"rrf top{RRF_TOP_N}, kw overlap>0": fused,
+        "keywords": (kw, kw_ms),
+        "embeddings" + ("" if prefixed else " (no prefixes)"): (emb, emb_ms),
+        "rrf naive": (naive, naive_ms),
+        f"rrf top{RRF_TOP_N}, kw overlap>0": (fused, fused_ms),
     }
+    pg = pg_methods(hard, vecs, n_faqs, fts_config) if prefixed else None
+    if pg is None and not prefixed:
+        print("Postgres rows skipped: faq_chunks holds prefixed vectors only")
+    methods |= pg or {}
 
     print(f"hard set, split={split}: {len(hard)} queries")
     print(
@@ -133,7 +189,7 @@ def main_hard(prefixed: bool, split: str) -> None:
         if not idx:
             continue
         qs = [hard[i] for i in idx]
-        for name, rankings in methods.items():
+        for name, (rankings, _) in methods.items():
             rs = [rankings[i] for i in idx]
             s = score(qs, rs)
             both = both_at_k(qs, rs)
@@ -143,24 +199,69 @@ def main_hard(prefixed: bool, split: str) -> None:
                 f"{s['recall@3']:9.2f}{s['mrr']:7.2f}{both_s}"
             )
 
+    print("\nlatency per query, ms (retrieval only, embeddings cached)")
+    print(f"{'method':<26}{'p50':>8}{'p95':>8}{'max':>8}")
+    for name, (_, ms) in methods.items():
+        p95 = statistics.quantiles(ms, n=20)[-1] if len(ms) > 1 else ms[0]
+        print(f"{name:<26}{statistics.median(ms):8.2f}{p95:8.2f}{max(ms):8.2f}")
+
+    shorts = ["kw", "emb", "naiv", "rrf", "fts", "hyb"][: len(methods)]
+    rankings = [r for r, _ in methods.values()]
+    emb = rankings[1]
+    head = " ".join(f"{s:>4}" for s in shorts)
     print(
-        f"\n{'id':<4} {'kind':<10} {'split':<5} {'exp':<4} {'kw':>3} {'emb':>3}"
-        f" {'naiv':>4} {'rrf':>3}  {'also@emb':<10}{'top':>6}  emb top 3"
+        f"\n{'id':<4} {'kind':<10} {'split':<5} {'exp':<4} {head}"
+        f"  {'also@emb':<10}{'top':>6}  emb top 3"
     )
-    for q, k, e, n, f, h in zip(hard, kw, emb, naive, fused, hits, strict=True):
+    for i, (q, h) in enumerate(zip(hard, hits, strict=True)):
+        e = emb[i]
         also = " ".join(f"{a}:{rank_of(a, e)}" for a in q.also)
         if q.expected is None:  # no FAQ answers it: the top score is what matters
-            exp, rk, re_, rn, rf = "-", "-", "-", "-", "-"
-            flag = "  (should refuse)"
+            exp, ranks, flag = "-", ["-"] * len(shorts), "  (should refuse)"
         else:
             exp = q.expected
-            rk, re_, rn, rf = (rank_of(exp, r) for r in (k, e, n, f))
-            solved = {q.expected, *q.also} <= set(e[:K]) if q.also else re_ == 1
+            ranks = [rank_of(exp, r[i]) for r in rankings]
+            solved = {exp, *q.also} <= set(e[:K]) if q.also else ranks[1] == 1
             flag = "" if solved else "  <-"
+        cells = " ".join(f"{r!s:>4}" for r in ranks)
         print(
-            f"{q.id:<4} {q.kind or '':<10} {q.split or '':<5} {exp:<4} {rk!s:>3} "
-            f"{re_!s:>3} {rn!s:>4} {rf!s:>3}  {also:<10}{h[0][1]:6.3f}  {' '.join(e[:K])}{flag}"
+            f"{q.id:<4} {q.kind or '':<10} {q.split or '':<5} {exp:<4} {cells}"
+            f"  {also:<10}{h[0][1]:6.3f}  {' '.join(e[:K])}{flag}"
         )
+
+
+def pg_methods(
+    hard: list[Query], vecs: list[list[float]], n_faqs: int, config: str
+) -> dict[str, tuple[list[list[str]], list[float]]] | None:
+    """fts_pg and hybrid_pg over the hard set, or None if Postgres is down.
+
+    k = every FAQ so MRR sees deep ranks. fts_pg still returns only FAQs sharing
+    a word; hybrid_pg at most 2 x RRF_TOP_N.
+    """
+    try:
+        conn = connect(connect_timeout=2)
+    except psycopg.OperationalError as e:
+        print(f"Postgres rows skipped, database not reachable: {e}")
+        return None
+    n = len(hard)
+    with conn:
+        fts, fts_ms = timed(
+            lambda i: [
+                h.faq_id
+                for h in keyword_search_pg(conn, hard[i].query, n_faqs, config=config)
+            ],
+            n,
+        )
+        hyb, hyb_ms = timed(
+            lambda i: hybrid_search_pg(
+                conn, hard[i].query, vecs[i], n_faqs, config=config
+            ),
+            n,
+        )
+    return {
+        f"fts_pg ({config})": (fts, fts_ms),
+        f"hybrid_pg ({config})": (hyb, hyb_ms),
+    }
 
 
 def report_no_answer(
