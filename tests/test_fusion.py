@@ -60,3 +60,42 @@ def test_rrf_top_n_drops_ids_only_seen_past_n():
 def test_rrf_rejects_top_n_below_one():
     with pytest.raises(ValueError, match="top_n"):
         rrf([["a"]], top_n=0)
+
+
+CASES = [
+    [["a", "b", "c"], ["b", "c", "a"]],
+    [["x", "a", "y"], ["z", "b", "y"]],
+    [["a", "b", "c"], ["c", "d"]],
+    [["c", "a", "b"]],
+]
+
+
+@pytest.mark.parametrize("rankings", CASES)
+def test_rrf_weights_none_and_all_ones_match_unweighted(rankings):
+    plain = rrf(rankings)
+
+    assert rrf(rankings, weights=None) == plain
+    assert rrf(rankings, weights=[1.0] * len(rankings)) == plain
+    assert rrf(rankings, top_n=2, weights=None) == rrf(rankings, top_n=2)
+
+
+def test_rrf_heavier_weight_flips_the_winner():
+    rankings = [["a", "b"], ["b", "a"]]
+    assert rrf(rankings)[0] == "a"  # tie, a seen first
+
+    assert rrf(rankings, weights=[1.0, 2.0])[0] == "b"
+    assert rrf(rankings, weights=[2.0, 1.0])[0] == "a"
+
+
+def test_rrf_weight_zero_ranking_contributes_nothing():
+    rankings = [["a", "b"], ["c", "b", "a"]]
+
+    # Same as leaving the ranking out: c, seen only there, is not listed.
+    assert rrf(rankings, weights=[1.0, 0.0]) == rrf([["a", "b"]]) == ["a", "b"]
+
+
+def test_rrf_weights_must_match_rankings_and_be_non_negative():
+    with pytest.raises(ValueError, match="weights"):
+        rrf([["a"], ["b"]], weights=[1.0])
+    with pytest.raises(ValueError, match="weights"):
+        rrf([["a"], ["b"]], weights=[1.0, -0.1])

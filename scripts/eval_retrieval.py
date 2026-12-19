@@ -190,7 +190,7 @@ def main_hard(prefixed: bool, split: str, fts_config: str, with_rewrite: bool) -
     if with_rewrite:
         rw_methods, rewrites = rewrite_methods(hard, vecs, faqs, doc_matrix)
         methods |= rw_methods
-        shorts += ["rw", "o+rw", "rwh"]
+        shorts += ["rw", "o+rw", "rwh", "wtd"]
 
     print(f"hard set, split={split}: {len(hard)} queries")
     print(
@@ -271,6 +271,8 @@ def rewrite_methods(
     orig+rewrite: embeddings of the original AND each rewrite: a bad rewrite
       (drift) can't hide the right FAQ completely.
     orig+rewrite hybrid: the same plus keyword_matches on every text.
+    orig+rewrite weighted: the rewrite ranking and the original's, weighted
+      0.7 / 0.3 (fixed before the run, not tuned). Embeddings only.
 
     Latency = this query's rewrite API call as first measured (cached since;
     call_ms, so free-tier rate-limit waits are left out) plus retrieval.
@@ -306,11 +308,16 @@ def rewrite_methods(
 
     n = len(hard)
     rw_ms = [float(r.call_ms or 0) for r in results]
+
+    def orig_rw_weighted(i: int) -> list[str]:
+        return rrf([only_rw(i), emb_of(vecs[i])], weights=[0.7, 0.3], top_n=RRF_TOP_N)
+
     methods: dict[str, tuple[list[list[str]], list[float]]] = {}
     for name, fn in (
         ("rewrite", only_rw),
         ("orig+rewrite", orig_rw),
         ("orig+rewrite hybrid", orig_rw_hybrid),
+        ("orig+rewrite weighted", orig_rw_weighted),
     ):
         rankings, ms = timed(fn, n)
         methods[name] = (rankings, [a + b for a, b in zip(ms, rw_ms, strict=True)])
