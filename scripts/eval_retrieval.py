@@ -5,6 +5,7 @@
     uv run python scripts/eval_retrieval.py --set hard      # Phase 7, dev split
     uv run python scripts/eval_retrieval.py --set hard --split test   # end of phase only
     uv run python scripts/eval_retrieval.py --set hard --fts-config english
+    uv run python scripts/eval_retrieval.py --set hard --rewrite   # + query rewriting
 
 --set hard also runs the Postgres methods (fts_pg, hybrid_pg) when the database
 is up: docker compose up -d && uv run python scripts/migrate.py
@@ -16,6 +17,7 @@ import argparse
 import statistics
 import time
 from collections.abc import Callable
+from pathlib import Path
 
 import numpy as np
 import psycopg
@@ -38,7 +40,12 @@ from ai_lab.faq import Faq, load_faqs
 from ai_lab.fusion import RRF_TOP_N, rrf
 from ai_lab.llm import embed
 from ai_lab.pg_search import FTS_CONFIGS, hybrid_search_pg, keyword_search_pg
+from ai_lab.rewrite import REWRITE_MODEL, RewriteResult, rewrite
 from ai_lab.vectors import search
+
+# Committed like the other eval caches: the rewrites are part of the result,
+# worth reading in review, and a rerun must not spend quota or change them.
+REWRITE_CACHE = Path("data/evals/cache/rewrite.jsonl")
 
 
 def main() -> None:
@@ -57,10 +64,15 @@ def main() -> None:
         default="simple",
         help="hard set only: text-search config for fts_pg and hybrid_pg",
     )
+    parser.add_argument(
+        "--rewrite",
+        action="store_true",
+        help="hard set only: add query-rewriting methods (LLM calls, cached)",
+    )
     args = parser.parse_args()
     prefixed = not args.no_prefixes
     if args.set == "hard":
-        main_hard(prefixed, args.split, args.fts_config)
+        main_hard(prefixed, args.split, args.fts_config, args.rewrite)
         return
 
     faqs = load_faqs()
@@ -128,7 +140,7 @@ def timed[T](
     return out, ms
 
 
-def main_hard(prefixed: bool, split: str, fts_config: str) -> None:
+def main_hard(prefixed: bool, split: str, fts_config: str, with_rewrite: bool) -> None:
     """Phase 7 hard set: recall@1/@3 and MRR per kind, plus both@3 for two-topic.
 
     Latency is per query, retrieval only: query embeddings come from the cache,
@@ -173,6 +185,12 @@ def main_hard(prefixed: bool, split: str, fts_config: str) -> None:
     if pg is None and not prefixed:
         print("Postgres rows skipped: faq_chunks holds prefixed vectors only")
     methods |= pg or {}
+    shorts = ["kw", "emb", "naiv", "rrf"] + (["fts", "hyb"] if pg else [])
+    rewrites: list[RewriteResult] = []
+    if with_rewrite:
+        rw_methods, rewrites = rewrite_methods(hard, vecs, faqs, doc_matrix)
+        methods |= rw_methods
+        shorts += ["rw", "o+rw", "rwh"]
 
     print(f"hard set, split={split}: {len(hard)} queries")
     print(
@@ -199,13 +217,15 @@ def main_hard(prefixed: bool, split: str, fts_config: str) -> None:
                 f"{s['recall@3']:9.2f}{s['mrr']:7.2f}{both_s}"
             )
 
-    print("\nlatency per query, ms (retrieval only, embeddings cached)")
+    print(
+        "\nlatency per query, ms (retrieval, embeddings cached; rewrite rows add"
+        " the rewrite call as first measured)"
+    )
     print(f"{'method':<26}{'p50':>8}{'p95':>8}{'max':>8}")
     for name, (_, ms) in methods.items():
         p95 = statistics.quantiles(ms, n=20)[-1] if len(ms) > 1 else ms[0]
         print(f"{name:<26}{statistics.median(ms):8.2f}{p95:8.2f}{max(ms):8.2f}")
 
-    shorts = ["kw", "emb", "naiv", "rrf", "fts", "hyb"][: len(methods)]
     rankings = [r for r, _ in methods.values()]
     emb = rankings[1]
     head = " ".join(f"{s:>4}" for s in shorts)
@@ -228,6 +248,98 @@ def main_hard(prefixed: bool, split: str, fts_config: str) -> None:
             f"{q.id:<4} {q.kind or '':<10} {q.split or '':<5} {exp:<4} {cells}"
             f"  {also:<10}{h[0][1]:6.3f}  {' '.join(e[:K])}{flag}"
         )
+        if rewrites:
+            r = rewrites[i]
+            said = " | ".join(r.queries) or (
+                f"(failed: {r.error})" if r.error else "(no rewrite)"
+            )
+            print(f"     {q.query}\n       -> {said}")
+
+    if rewrites:
+        report_rewrites(hard, rewrites)
+
+
+def rewrite_methods(
+    hard: list[Query],
+    vecs: list[list[float]],
+    faqs: list[Faq],
+    doc_matrix: np.ndarray,
+) -> tuple[dict[str, tuple[list[list[str]], list[float]]], list[RewriteResult]]:
+    """Three ways to use the rewrites, all in Python, all fused with rrf():
+
+    rewrite: embeddings of the rewrites only (the original only if none came back).
+    orig+rewrite: embeddings of the original AND each rewrite: a bad rewrite
+      (drift) can't hide the right FAQ completely.
+    orig+rewrite hybrid: the same plus keyword_matches on every text.
+
+    Latency = this query's rewrite API call as first measured (cached since;
+    call_ms, so free-tier rate-limit waits are left out) plus retrieval.
+    Embedding the rewrites is another API call, not included.
+    """
+    results = [rewrite(q.query, cache_path=REWRITE_CACHE) for q in hard]
+    texts = sorted({t for r in results for t in r.queries})
+    rw_vec = dict(zip(texts, embed(texts, kind="query"), strict=True)) if texts else {}
+    ids = [f.id for f in faqs]
+    n_faqs = len(faqs)
+
+    def emb_of(v: list[float]) -> list[str]:
+        return [ids[j] for j, _ in search(v, doc_matrix, k=n_faqs)]
+
+    def only_rw(i: int) -> list[str]:
+        qs = results[i].queries
+        if not qs:  # failed or nothing better: fall back, as production would
+            return emb_of(vecs[i])
+        return rrf([emb_of(rw_vec[t]) for t in qs], top_n=RRF_TOP_N)
+
+    def orig_rw(i: int) -> list[str]:
+        lists = [emb_of(vecs[i])] + [emb_of(rw_vec[t]) for t in results[i].queries]
+        return rrf(lists, top_n=RRF_TOP_N)
+
+    def orig_rw_hybrid(i: int) -> list[str]:
+        texts_vecs = [(hard[i].query, vecs[i])] + [
+            (t, rw_vec[t]) for t in results[i].queries
+        ]
+        lists: list[list[str]] = []
+        for text, v in texts_vecs:
+            lists += [keyword_matches(text, faqs), emb_of(v)]
+        return rrf(lists, top_n=RRF_TOP_N)
+
+    n = len(hard)
+    rw_ms = [float(r.call_ms or 0) for r in results]
+    methods: dict[str, tuple[list[list[str]], list[float]]] = {}
+    for name, fn in (
+        ("rewrite", only_rw),
+        ("orig+rewrite", orig_rw),
+        ("orig+rewrite hybrid", orig_rw_hybrid),
+    ):
+        rankings, ms = timed(fn, n)
+        methods[name] = (rankings, [a + b for a, b in zip(ms, rw_ms, strict=True)])
+    return methods, results
+
+
+def report_rewrites(hard: list[Query], results: list[RewriteResult]) -> None:
+    """How the rewriter behaved: failures, queries per message, call latency."""
+    failed = [q.id for q, r in zip(hard, results, strict=True) if r.error]
+    counts = [len(r.queries) for r in results if not r.error]
+    ms = [r.call_ms for r in results if r.call_ms is not None]
+    print(f"\nrewriter {REWRITE_MODEL}: {len(results)} messages")
+    if failed:
+        print(f"  FAILED (searched with the original, not cached): {failed}")
+    for c in sorted(set(counts)):
+        print(f"  {c} quer{'y' if c == 1 else 'ies'}: {counts.count(c)} messages")
+    if ms:
+        p95 = statistics.quantiles(ms, n=20)[-1] if len(ms) > 1 else ms[0]
+        print(
+            f"  API call ms, first measured: p50 {statistics.median(ms):.0f}"
+            f"  p95 {p95:.0f}  max {max(ms)}"
+        )
+    slow = sum(
+        r.latency_ms - r.call_ms > 1000
+        for r in results
+        if r.latency_ms is not None and r.call_ms is not None
+    )
+    if slow:
+        print(f"  {slow} calls also waited >1 s in retries (rate limits, 503s)")
 
 
 def pg_methods(

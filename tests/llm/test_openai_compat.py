@@ -145,3 +145,14 @@ def test_openrouter_gets_the_json_schema(fake):
 def test_a_gemini_model_id_is_refused():
     with pytest.raises(ValueError, match="not an OpenAI-compatible"):
         openai_compat.ask_structured("q", Verdict, model="gemini-3.8-flash")
+
+
+def test_temperature_is_sent_only_when_given(fake):
+    client = fake(completion('{"ok": true}'), completion('{"ok": true}'))
+
+    openai_compat.ask_structured("q", Verdict, model="deepseek-x", temperature=0.0)
+    openai_compat.ask_structured("q", Verdict, model="deepseek-x")
+
+    assert client.calls[0]["temperature"] == 0.0
+    # omit is the SDK's "leave it out of the request" marker.
+    assert client.calls[1]["temperature"] is openai.omit

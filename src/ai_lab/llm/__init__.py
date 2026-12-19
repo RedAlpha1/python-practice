@@ -26,15 +26,21 @@ def ask_structured[T: BaseModel](
     model: str | None = None,
     max_tokens: int | None = None,
     thinking_budget: int | None = None,
+    temperature: float | None = None,
 ) -> tuple[T, LLMResponse]:
     """Ask for JSON matching `schema`, from whichever provider serves `model`:
     Gemini by default, DeepSeek or OpenRouter by model id (see openai_compat)."""
     if model is not None and openai_compat.provider_for(model):
         return openai_compat.ask_structured(
-            prompt, schema, system, model=model, max_tokens=max_tokens
+            prompt,
+            schema,
+            system,
+            model=model,
+            max_tokens=max_tokens,
+            temperature=temperature,
         )
     return gemini.ask_structured(
-        prompt, schema, system, model, max_tokens, thinking_budget
+        prompt, schema, system, model, max_tokens, thinking_budget, temperature
     )
 
 

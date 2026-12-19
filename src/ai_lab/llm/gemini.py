@@ -99,8 +99,10 @@ def _build_config(
     system: str | None,
     max_tokens: int | None,
     thinking_budget: int | None,
+    temperature: float | None = None,
 ) -> types.GenerateContentConfig:
     return types.GenerateContentConfig(
+        temperature=temperature,  # None: the model's own default
         max_output_tokens=(
             get_settings().max_tokens if max_tokens is None else max_tokens
         ),
@@ -386,9 +388,10 @@ def ask_structured[T: BaseModel](
     model: str | None = None,
     max_tokens: int | None = None,
     thinking_budget: int | None = None,
+    temperature: float | None = None,
 ) -> tuple[T, LLMResponse]:
     """Ask for JSON that matches `schema`; return the validated object and the usage."""
-    config = _build_config(system, max_tokens, thinking_budget)
+    config = _build_config(system, max_tokens, thinking_budget, temperature)
     config.response_mime_type = "application/json"
     config.response_json_schema = schema.model_json_schema()
 

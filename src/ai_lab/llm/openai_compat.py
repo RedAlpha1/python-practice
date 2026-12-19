@@ -19,6 +19,7 @@ from functools import cache
 from typing import Any, Literal
 
 import openai
+from openai import omit
 from openai.types.chat.completion_create_params import ResponseFormat
 from pydantic import BaseModel, SecretStr
 
@@ -133,6 +134,7 @@ def ask_structured[T: BaseModel](
     *,
     model: str,
     max_tokens: int | None = None,
+    temperature: float | None = None,
 ) -> tuple[T, LLMResponse]:
     """Ask for JSON that matches `schema`; return the validated object and the usage."""
     provider = provider_for(model)
@@ -149,6 +151,8 @@ def ask_structured[T: BaseModel](
             ],
             response_format=_response_format(schema, provider),
             max_tokens=get_settings().max_tokens if max_tokens is None else max_tokens,
+            # omit: not sent at all. Some providers reject it for some models.
+            temperature=omit if temperature is None else temperature,
         )
 
     choice = resp.choices[0] if resp.choices else None
