@@ -12,10 +12,12 @@ import argparse
 
 from ai_lab.evals.retrieval import (
     HARD_QUERIES_PATH,
+    RRF_TOP_N,
     K,
     Query,
     best_threshold,
     both_at_k,
+    keyword_matches,
     keyword_rank,
     load_queries,
     margin,
@@ -103,11 +105,17 @@ def main_hard(prefixed: bool, split: str) -> None:
     hits = [[(ids[i], s) for i, s in search(v, doc_vecs, k=len(faqs))] for v in vecs]
     kw = [keyword_rank(q.query, faqs) for q in hard]
     emb = [[i for i, _ in h] for h in hits]
-    fused = [rrf([k, e]) for k, e in zip(kw, emb, strict=True)]
+    # naive: full rankings, zero-overlap FAQs in file order. Kept as the before.
+    naive = [rrf([k, e]) for k, e in zip(kw, emb, strict=True)]
+    fused = [
+        rrf([keyword_matches(q.query, faqs), e], top_n=RRF_TOP_N)
+        for q, e in zip(hard, emb, strict=True)
+    ]
     methods = {
         "keywords": kw,
         "embeddings" + ("" if prefixed else " (no prefixes)"): emb,
-        "rrf(keywords, embeddings)": fused,
+        "rrf naive": naive,
+        f"rrf top{RRF_TOP_N}, kw overlap>0": fused,
     }
 
     print(f"hard set, split={split}: {len(hard)} queries")
@@ -137,20 +145,21 @@ def main_hard(prefixed: bool, split: str) -> None:
 
     print(
         f"\n{'id':<4} {'kind':<10} {'split':<5} {'exp':<4} {'kw':>3} {'emb':>3}"
-        f" {'rrf':>3}  {'also@emb':<10}{'top':>6}  emb top 3"
+        f" {'naiv':>4} {'rrf':>3}  {'also@emb':<10}{'top':>6}  emb top 3"
     )
-    for q, k, e, f, h in zip(hard, kw, emb, fused, hits, strict=True):
+    for q, k, e, n, f, h in zip(hard, kw, emb, naive, fused, hits, strict=True):
         also = " ".join(f"{a}:{rank_of(a, e)}" for a in q.also)
         if q.expected is None:  # no FAQ answers it: the top score is what matters
-            exp, rk, re_, rf, flag = "-", "-", "-", "-", "  (should refuse)"
+            exp, rk, re_, rn, rf = "-", "-", "-", "-", "-"
+            flag = "  (should refuse)"
         else:
             exp = q.expected
-            rk, re_, rf = (rank_of(exp, r) for r in (k, e, f))
+            rk, re_, rn, rf = (rank_of(exp, r) for r in (k, e, n, f))
             solved = {q.expected, *q.also} <= set(e[:K]) if q.also else re_ == 1
             flag = "" if solved else "  <-"
         print(
             f"{q.id:<4} {q.kind or '':<10} {q.split or '':<5} {exp:<4} {rk!s:>3} "
-            f"{re_!s:>3} {rf!s:>3}  {also:<10}{h[0][1]:6.3f}  {' '.join(e[:K])}{flag}"
+            f"{re_!s:>3} {rn!s:>4} {rf!s:>3}  {also:<10}{h[0][1]:6.3f}  {' '.join(e[:K])}{flag}"
         )
 
 

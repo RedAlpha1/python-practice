@@ -136,6 +136,36 @@ def test_rrf_rejects_negative_k_and_duplicate_ids():
         E.rrf([["a", "a"]])
 
 
+def test_rrf_top_n_ignores_ranks_past_n():
+    # Uncut, c gets 1/61 + 1/63 and leads. Cut at 2, its rank-3 1/63 is gone:
+    # c ties a at 1/61 and a, seen first, wins.
+    rankings = [["a", "b", "c"], ["c", "d"]]
+    assert E.rrf(rankings)[:2] == ["c", "a"]
+    assert E.rrf(rankings, top_n=2) == ["a", "c", "b", "d"]
+
+
+def test_rrf_top_n_drops_ids_only_seen_past_n():
+    assert E.rrf([["a", "b", "c"]], top_n=2) == ["a", "b"]
+
+
+def test_rrf_rejects_top_n_below_one():
+    with pytest.raises(ValueError, match="top_n"):
+        E.rrf([["a"]], top_n=0)
+
+
+def test_keyword_matches_keeps_only_faqs_sharing_a_word():
+    faqs = [faq("a", "salary date"), faq("b", "otp not coming"), faq("c", "otp")]
+
+    assert E.keyword_matches("otp coming", faqs) == ["b", "c"]
+
+
+def test_keyword_matches_empty_when_nothing_overlaps():
+    faqs = [faq("a", "x"), faq("b", "y")]
+
+    assert E.keyword_matches("zzz", faqs) == []
+    assert E.keyword_matches("the", faqs) == []  # only stopwords
+
+
 def test_score_recall_and_mrr():
     queries = [query("a"), query("b"), query("c")]
     rankings = [["a", "x", "y"], ["x", "x2", "b"], ["x", "y", "z", "c"]]
