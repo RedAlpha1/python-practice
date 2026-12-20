@@ -1,5 +1,10 @@
 """Re-ranking: reorder a short list of retrieved FAQs by reading query and FAQ together.
 
+EVALUATED, NOT USED. rag.answer() does not rerank. Cross-encoder: fails on
+romanized Hindi (messy recall@1 0.90 -> 0.30). LLM rerank: best recall@1 (0.94)
+but recall@3 already 1.00 without it, for +1.3-3.5 s and one more LLM call per
+message. See docs/phase7-retrieval.md.
+
 Retrieval scores query and FAQ apart (one vector each); a reranker sees both at
 once, so it can judge "does this FAQ answer this message". Too slow for the
 whole corpus, fine for the top 10.

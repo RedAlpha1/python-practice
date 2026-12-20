@@ -1,5 +1,11 @@
 """FAQ search inside Postgres: vector (search_pg), keyword (keyword_search_pg),
-and both fused (hybrid_search_pg)."""
+and both fused (hybrid_search_pg).
+
+In production: search_pg only (rag.answer()).
+keyword_search_pg and hybrid_search_pg: EVALUATED, NOT USED. On the Phase 7
+hard set, hybrid tied plain embeddings (recall@1 0.76 vs 0.79): Hinglish shares
+few words with the English FAQ. See docs/phase7-retrieval.md.
+"""
 
 from collections.abc import Sequence
 from dataclasses import dataclass

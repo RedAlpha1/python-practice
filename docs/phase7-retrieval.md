@@ -1,0 +1,66 @@
+# Phase 7: retrieval decision
+
+Hard set, **dev split only** (33 queries: messy, near_dup, rare_term, two_topic).
+k = 3 sources go to the answer model. The test split has not been run.
+
+| method | recall@1 | recall@3 | mrr | both@3 | near_dup r@1 | added latency p50 |
+|---|---|---|---|---|---|---|
+| embeddings (Phase 6) | 0.79 | 0.91 | 0.86 | 1.00 | 0.33 | 0.1 ms |
+| hybrid: rrf(keywords, embeddings), top 10 | 0.76 | 0.94 | 0.85 | 1.00 | 0.44 | 0.2 ms |
+| hybrid in Postgres (FTS `english`) | 0.76 | 0.94 | 0.85 | 1.00 | 0.44 | 1.0 ms |
+| rewrite only | 0.91 | 1.00 | 0.95 | 0.67 | 0.89 | 536 ms |
+| **orig+rewrite (rrf)** | **0.82** | **1.00** | **0.90** | **1.00** | **0.44** | **536 ms** |
+| orig+rewrite + keywords | 0.79 | 0.91 | 0.87 | 1.00 | 0.56 | 537 ms |
+| orig+rewrite weighted 0.7/0.3 | 0.82 | 1.00 | 0.91 | 0.83 | 0.67 | 536 ms |
+| embeddings -> cross-encoder (bge-reranker-v2-m3) | 0.61 | 0.73 | 0.71 | 0.67 | 0.44 | +377 ms |
+| embeddings -> LLM rerank | 0.94 | 1.00 | 0.97 | 1.00 | 0.78 | +1259 ms |
+
+Latency: rewrite = the flash-lite API call (p95 808 ms); rerank = the rerank
+step alone (LLM p95 3.1 s). Embedding the rewrites adds one more embed call.
+
+## Decision
+
+**orig+rewrite, no reranker.** `rag.answer()` rewrites the question into 1-3
+English queries, searches the original and each rewrite (top 10 each), fuses
+with equal-weight RRF and keeps the top 3. The answer prompt gets the original
+question. The refusal threshold stays on the original query's best cosine.
+
+## Why
+
+- **recall@3 is the metric that matters at k = 3.** The answer model picks the
+  right FAQ from rank 2 or 3 (docs/near-dup-answers.md); a miss is the FAQ
+  falling out of the top 3. orig+rewrite gets recall@3 1.00, up from 0.91.
+- **Keeping the original guards against drift.** Rewrite-only scores higher on
+  recall@1 but merged two-topic questions into one query (x02, x47): both@3
+  0.67. With the original in the fusion, both@3 stays 1.00.
+- **No reranker.** The LLM reranker has the best recall@1 (0.94) but recall@3
+  is already 1.00 without it, and it costs 1.3-3.5 s and a second LLM call per
+  message. The cross-encoder can't read romanized Hindi (messy recall@1 0.90 ->
+  0.30). Both are in `rerank.py`, marked evaluated, not used.
+- **No keywords.** Hinglish shares few words with the English FAQ: hybrid tied
+  embeddings, and keywords on top of rewrites made recall@3 worse.
+- **Weighting didn't help.** 0.7/0.3 gained recall@1 on near_dup but lost
+  both@3, and was fixed before its single run, so it can't be tuned on dev.
+
+## Production check (RAG eval, main set)
+
+`eval_all.py --check` with orig+rewrite in `answer()`, 40 (case, run), all run
+fresh, against the Phase 6 system: **gate passed**. retrieval_hit 23/23,
+decision_correct 40/40, answer_correct 22/22, citation_correct 22/22,
+language_ok 35/35, faithful 35/35 (baseline 34/35), relevant 34/35 (same).
+
+On the way, the gate first refused: `Query` gained `kind`, `split` and `also`
+for the hard set, and those empty fields moved the RAG case fingerprint with no
+real change. Fix: case labels now drop fields left at their defaults
+(`exclude_defaults=True`), so the next optional field won't do that. That moved
+the fingerprint once more, so the Phase 6 system was re-baselined under it
+(`--rag-retrieval embeddings`, all 40 from the old cache, identical numbers).
+
+## Caveats
+
+- 33 dev queries: one query moves a rate by 0.03.
+- The rewrite and rerank prompts were written after seeing the dev queries.
+  The test split, run once at the end of the phase, is the real check.
+- The rewriter adds ~0.5 s and one flash-lite call before every search. It
+  falls back to the original on any error, but `ask_structured` retries up to
+  3 times at a 60 s timeout: production needs a short timeout and no retries.
