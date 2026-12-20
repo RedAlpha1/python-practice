@@ -8,17 +8,15 @@ Never raises. Any failure returns [] and the caller searches with the original
 message alone: an extra LLM call must not be able to break retrieval.
 """
 
-import hashlib
-import json
 import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 from pydantic import BaseModel
 
+from ai_lab.jsonl_cache import JsonlCache, hash_json
 from ai_lab.llm import LLMResponse, ask_structured
 
 logger = logging.getLogger(__name__)
@@ -61,15 +59,10 @@ class Rewrites(BaseModel):
     queries: list[str]
 
 
-def _hash(payload: Any) -> str:
-    blob = json.dumps(payload, sort_keys=True, ensure_ascii=False)
-    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
-
-
 def prompt_version() -> str:
     """Short hash of everything that shapes the reply. Part of every cache key."""
     schema = Rewrites.model_json_schema()
-    return _hash({"system": SYSTEM, "template": TEMPLATE, "schema": schema})[:12]
+    return hash_json({"system": SYSTEM, "template": TEMPLATE, "schema": schema})[:12]
 
 
 PROMPT_VERSION = prompt_version()
@@ -88,40 +81,16 @@ class RewriteResult:
 
 AskFn = Callable[..., tuple[Rewrites, LLMResponse]]
 
-# key -> cache entry (see _entry). Filled from calls and from disk files.
-_memo: dict[str, dict[str, Any]] = {}
-_loaded: set[Path] = set()
+_cache = JsonlCache("rewrite", MEMO_MAX)
 
 
 def clear_memo() -> None:
     """Forget everything in memory: as if the process restarted. For tests."""
-    _memo.clear()
-    _loaded.clear()
+    _cache.clear()
 
 
 def _key(text: str, model: str) -> str:
-    return _hash({"text": text, "model": model, "prompt_version": PROMPT_VERSION})
-
-
-def _remember(key: str, entry: dict[str, Any]) -> None:
-    _memo[key] = entry
-    while len(_memo) > MEMO_MAX:
-        del _memo[next(iter(_memo))]  # dicts keep insertion order: oldest first
-
-
-def _load(path: Path) -> None:
-    """Read a cache file into memory once per process. Bad lines are skipped."""
-    if path in _loaded:
-        return
-    _loaded.add(path)
-    if not path.exists():
-        return
-    for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-        try:
-            entry = json.loads(line)
-            _remember(entry["key"], entry)
-        except (json.JSONDecodeError, KeyError, TypeError):
-            logger.warning("skipping %s line %d: not a rewrite entry", path, lineno)
+    return hash_json({"text": text, "model": model, "prompt_version": PROMPT_VERSION})
 
 
 def clean(queries: list[str], text: str) -> list[str]:
@@ -152,10 +121,7 @@ def rewrite(
     if not text.strip():
         return RewriteResult([], None, cached=False)
     key = _key(text, model)
-    if cache_path is not None:
-        _load(cache_path)
-    if key in _memo:
-        hit = _memo[key]
+    if (hit := _cache.get(key, cache_path)) is not None:
         return RewriteResult(
             hit["queries"], hit["latency_ms"], cached=True, call_ms=hit.get("call_ms")
         )
@@ -176,7 +142,6 @@ def rewrite(
     latency_ms = round((time.perf_counter() - start) * 1000)
 
     entry = {
-        "key": key,
         "text": text,
         "model": model,
         "prompt_version": PROMPT_VERSION,
@@ -185,11 +150,7 @@ def rewrite(
         "latency_ms": latency_ms,
         "call_ms": response.latency_ms,
     }
-    _remember(key, entry)
-    if cache_path is not None:
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(cache_path, "a", encoding="utf-8") as f:
-            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    _cache.put(key, entry, cache_path)
     return RewriteResult(
         entry["queries"], latency_ms, cached=False, call_ms=response.latency_ms
     )

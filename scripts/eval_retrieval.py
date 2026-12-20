@@ -6,6 +6,7 @@
     uv run python scripts/eval_retrieval.py --set hard --split test   # end of phase only
     uv run python scripts/eval_retrieval.py --set hard --fts-config english
     uv run python scripts/eval_retrieval.py --set hard --rewrite   # + query rewriting
+    uv run --extra rerank python scripts/eval_retrieval.py --set hard --rewrite  # + rerank
 
 --set hard also runs the Postgres methods (fts_pg, hybrid_pg) when the database
 is up: docker compose up -d && uv run python scripts/migrate.py
@@ -40,12 +41,14 @@ from ai_lab.faq import Faq, load_faqs
 from ai_lab.fusion import RRF_TOP_N, rrf
 from ai_lab.llm import embed
 from ai_lab.pg_search import FTS_CONFIGS, hybrid_search_pg, keyword_search_pg
+from ai_lab.rerank import CrossEncoderReranker, LlmReranker
 from ai_lab.rewrite import REWRITE_MODEL, RewriteResult, rewrite
 from ai_lab.vectors import search
 
 # Committed like the other eval caches: the rewrites are part of the result,
 # worth reading in review, and a rerun must not spend quota or change them.
 REWRITE_CACHE = Path("data/evals/cache/rewrite.jsonl")
+RERANK_CACHE = Path("data/evals/cache/rerank.jsonl")
 
 
 def main() -> None:
@@ -191,6 +194,9 @@ def main_hard(prefixed: bool, split: str, fts_config: str, with_rewrite: bool) -
         rw_methods, rewrites = rewrite_methods(hard, vecs, faqs, doc_matrix)
         methods |= rw_methods
         shorts += ["rw", "o+rw", "rwh", "wtd"]
+        reranked = rerank_methods(hard, emb, methods["orig+rewrite"][0], faqs)
+        methods |= reranked
+        shorts += [n.split()[0] for n in reranked]
 
     print(f"hard set, split={split}: {len(hard)} queries")
     print(
@@ -219,7 +225,8 @@ def main_hard(prefixed: bool, split: str, fts_config: str, with_rewrite: bool) -
 
     print(
         "\nlatency per query, ms (retrieval, embeddings cached; rewrite rows add"
-        " the rewrite call as first measured)"
+        " the rewrite call as first measured; A1-B2 rows are the rerank step"
+        " alone)"
     )
     print(f"{'method':<26}{'p50':>8}{'p95':>8}{'max':>8}")
     for name, (_, ms) in methods.items():
@@ -257,6 +264,57 @@ def main_hard(prefixed: bool, split: str, fts_config: str, with_rewrite: bool) -
 
     if rewrites:
         report_rewrites(hard, rewrites)
+
+
+def rerank_methods(
+    hard: list[Query],
+    emb: list[list[str]],
+    orig_rw: list[list[str]],
+    faqs: list[Faq],
+) -> dict[str, tuple[list[list[str]], list[float]]]:
+    """Rerank the top RRF_TOP_N of two first stages with two rerankers.
+
+    A = embeddings of the original, B = orig+rewrite. 1 = cross-encoder,
+    2 = LLM. Both rerank with the ORIGINAL message, never the rewrite.
+    Latency = the rerank step alone: measured for the cross-encoder, the API
+    call as first measured (cached since) for the LLM.
+    """
+    by_id = {f.id: f for f in faqs}
+    n = len(hard)
+
+    def top(rankings: list[list[str]], i: int) -> list[Faq]:
+        return [by_id[x] for x in rankings[i][:RRF_TOP_N]]
+
+    methods: dict[str, tuple[list[list[str]], list[float]]] = {}
+    try:
+        ce = CrossEncoderReranker()
+    except ImportError as e:
+        print(f"cross-encoder rows skipped, run with --extra rerank: {e}")
+        ce = None
+    if ce is not None:
+        print(f"\ncross-encoder {ce.model_name}: load {ce.load_s:.1f} s (from disk)")
+        for name, first in (
+            ("A1 emb -> cross-enc", emb),
+            ("B1 o+rw -> cross-enc", orig_rw),
+        ):
+            rankings, ms = timed(
+                lambda i, r=first: ce.rerank(hard[i].query, top(r, i)), n
+            )
+            methods[name] = (rankings, ms)
+
+    llm = LlmReranker(cache_path=RERANK_CACHE)
+    for name, first in (("A2 emb -> llm", emb), ("B2 o+rw -> llm", orig_rw)):
+        results = [
+            llm.rerank_detailed(q.query, top(first, i)) for i, q in enumerate(hard)
+        ]
+        failed = [q.id for q, r in zip(hard, results, strict=True) if r.error]
+        if failed:
+            print(f"{name}: FAILED, kept retrieval order (not cached): {failed}")
+        methods[name] = (
+            [r.ids for r in results],
+            [float(r.call_ms or 0) for r in results],
+        )
+    return methods
 
 
 def rewrite_methods(
