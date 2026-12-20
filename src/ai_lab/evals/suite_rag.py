@@ -50,7 +50,10 @@ def to_case(q: Query) -> Case:
     return Case(
         id=q.id,
         inputs={"query": q.query},
-        labels=q.model_dump(exclude={"id", "query", "heldout"}),
+        # exclude_defaults: an optional field left at its default is not part of
+        # the case. Adding a new optional field to Query then leaves every
+        # existing case, and the case fingerprint, unchanged.
+        labels=q.model_dump(exclude={"id", "query", "heldout"}, exclude_defaults=True),
         tags=frozenset(tags),
     )
 
@@ -92,6 +95,13 @@ def _cached_rewrite(text: str) -> list[str]:
 
 # What the old cache (eval_rag.py, before Phase 7) was made with.
 LEGACY_RETRIEVAL = "embeddings"
+# "rewrite": answer() as in production. "embeddings": no rewrite, which is
+# exactly Phase 6 retrieval: to save a baseline on the unchanged system.
+RETRIEVALS = ("rewrite", LEGACY_RETRIEVAL)
+
+
+def _no_rewrite(text: str) -> list[str]:
+    return []
 
 
 class RagSystem:
@@ -103,10 +113,17 @@ class RagSystem:
         k: int = K,
         answer_fn: Callable[[str], RagResult] | None = None,
         legacy_path: Path | None = rag_eval.CACHE_PATH,
+        retrieval: str = "rewrite",
     ) -> None:
+        if retrieval not in RETRIEVALS:
+            raise ValueError(
+                f"retrieval must be one of {RETRIEVALS}, got {retrieval!r}"
+            )
         self.k = k
+        self.retrieval = retrieval
+        rewrite_fn = _cached_rewrite if retrieval == "rewrite" else _no_rewrite
         self._answer = answer_fn or (
-            lambda text: answer(text, k=self.k, rewrite_fn=_cached_rewrite)
+            lambda text: answer(text, k=self.k, rewrite_fn=rewrite_fn)
         )
         self.legacy_path = legacy_path
 
@@ -120,7 +137,7 @@ class RagSystem:
             "embed_model": s.embed_model,
             "threshold": SCORE_THRESHOLD,
             "k": self.k,
-            "retrieval": RETRIEVAL,
+            "retrieval": RETRIEVAL if self.retrieval == "rewrite" else LEGACY_RETRIEVAL,
         }
 
     def run(self, case: Case) -> dict[str, Any]:
