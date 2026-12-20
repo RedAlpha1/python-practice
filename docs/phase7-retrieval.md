@@ -56,6 +56,27 @@ real change. Fix: case labels now drop fields left at their defaults
 the fingerprint once more, so the Phase 6 system was re-baselined under it
 (`--rag-retrieval embeddings`, all 40 from the old cache, identical numbers).
 
+## End to end on the hard set (answer(), dev)
+
+`scripts/eval_hard_answers.py`: answer() with Phase 6 retrieval vs
+orig+rewrite, 33 dev queries each. No key_facts in the hard set, so
+answer_correct is not measured.
+
+| retrieval | retrieval_hit | decision | cited | language_ok | both_in_sources |
+|---|---|---|---|---|---|
+| Phase 6 | 30/33 | 27/33 | 25/27 | 32/32 | 6/6 |
+| orig+rewrite | **33/33** | **28/33** | **27/28** | 32/32 | 6/6 |
+
+Retrieval is fixed: every expected FAQ now reaches the model. The answers
+improve less. x39 now answers (refused before), and x01 now cites the bike FAQ
+too. Of the 5 wrong decisions left, none is retrieval:
+- x16, x19, x32, x35: refused with the expected FAQ in the sources. The model
+  reads "not listed" (Lucknow) or "not exactly this" (money not received) as
+  "not covered". Generation, not retrieval.
+- x12 "slry kb aygi": refused:low_score. f05 is rank 1, but the original
+  query's best cosine is 0.604, under the 0.62 threshold. The threshold stays
+  on the original by design, so the rewrite can't rescue it.
+
 ## Caveats
 
 - 33 dev queries: one query moves a rate by 0.03.
