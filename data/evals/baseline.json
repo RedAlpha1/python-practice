@@ -54,7 +54,8 @@
       "thinking_budget": null,
       "embed_model": "gemini-embedding-2",
       "threshold": 0.62,
-      "k": 3
+      "k": 3,
+      "retrieval": "embeddings"
     },
     "injection": {
       "model": "gemini-3.5-flash-lite",
@@ -70,7 +71,7 @@
   },
   "measurement": {
     "rag": {
-      "cases": "cdf3adb88bd9",
+      "cases": "957e8603bab0",
       "scorers": {
         "rag": {
           "version": "1",
