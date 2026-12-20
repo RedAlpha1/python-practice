@@ -21,16 +21,21 @@ from ai_lab.evals.retrieval import Query
 from ai_lab.llm import LLMError, StructuredOutputError, call_context
 from ai_lab.rag import (
     PROMPT_VERSION,
+    RETRIEVAL,
     SCORE_THRESHOLD,
     RagResult,
     RagUnavailable,
     answer,
     apply_guard,
 )
+from ai_lab.rewrite import rewrite_query
 
 logger = logging.getLogger(__name__)
 
 K = 3
+# Shared with scripts/eval_retrieval.py: one query is rewritten once, ever, and
+# a rerun of the eval gets exactly the same rewrites.
+REWRITE_CACHE_PATH = Path("data/evals/cache/rewrite.jsonl")
 
 
 # --- cases ------------------------------------------------------------------------
@@ -81,6 +86,14 @@ def to_result(output: dict[str, Any]) -> RagResult:
 # --- system -----------------------------------------------------------------------
 
 
+def _cached_rewrite(text: str) -> list[str]:
+    return rewrite_query(text, cache_path=REWRITE_CACHE_PATH)
+
+
+# What the old cache (eval_rag.py, before Phase 7) was made with.
+LEGACY_RETRIEVAL = "embeddings"
+
+
 class RagSystem:
     name = "rag"
 
@@ -92,7 +105,9 @@ class RagSystem:
         legacy_path: Path | None = rag_eval.CACHE_PATH,
     ) -> None:
         self.k = k
-        self._answer = answer_fn or (lambda text: answer(text, k=self.k))
+        self._answer = answer_fn or (
+            lambda text: answer(text, k=self.k, rewrite_fn=_cached_rewrite)
+        )
         self.legacy_path = legacy_path
 
     def config(self) -> dict[str, Any]:
@@ -105,6 +120,7 @@ class RagSystem:
             "embed_model": s.embed_model,
             "threshold": SCORE_THRESHOLD,
             "k": self.k,
+            "retrieval": RETRIEVAL,
         }
 
     def run(self, case: Case) -> dict[str, Any]:
@@ -135,6 +151,11 @@ class RagSystem:
         return {f: c[f] for f in fields}
 
     def legacy(self, case: Case, run: int) -> dict[str, Any] | None:
+        # The old cache predates rewriting and its key has no retrieval field:
+        # every entry was made with embeddings-only retrieval. Never read it
+        # for the current retrieval.
+        if self.config()["retrieval"] != LEGACY_RETRIEVAL:
+            return None
         key = rag_eval.cache_key(case.inputs["query"], run, **self._legacy_key_parts)
         entry = self._legacy.get(key)
         if entry is None:

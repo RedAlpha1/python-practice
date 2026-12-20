@@ -1,6 +1,7 @@
 """Rank fusion: merge rankings from different retrievers into one.
 
-Used by the hybrid search in pg_search and by the retrieval eval.
+Used by rag.answer() (original + rewrites), by the retrieval eval, and by the
+hybrid search in pg_search (evaluated, not used).
 """
 
 RRF_K = 60  # the constant from the RRF paper (Cormack et al. 2009)

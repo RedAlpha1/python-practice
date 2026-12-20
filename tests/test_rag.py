@@ -620,9 +620,9 @@ def test_answered_times_every_stage():
     result = run(SlowCalls(reply=ans(True, ["f05"])))
 
     t = result.timings_ms
-    assert set(t) == {"embed", "search", "llm", "guard", "total"}
+    assert set(t) == {"rewrite", "embed", "search", "fuse", "llm", "guard", "total"}
     assert t["llm"] >= 50
-    stages = t["embed"] + t["search"] + t["llm"] + t["guard"]
+    stages = sum(v for name, v in t.items() if name != "total")
     assert t["total"] >= stages - 0.5  # each value is rounded to 0.1 ms
 
 
@@ -633,7 +633,7 @@ def test_low_score_has_no_llm_timing():
     result = run(Calls(reply=ans(True, ["f05"])), search=low)
 
     assert result.outcome == "refused:low_score"
-    assert set(result.timings_ms) == {"embed", "search", "total"}
+    assert set(result.timings_ms) == {"rewrite", "embed", "search", "fuse", "total"}
 
 
 def test_citation_fallback_still_times_the_guard():
@@ -653,7 +653,7 @@ def test_rag_unavailable_carries_timings_up_to_the_failed_stage():
         run(SlowFail())
 
     t = info.value.timings_ms
-    assert set(t) == {"embed", "search", "llm", "total"}
+    assert set(t) == {"rewrite", "embed", "search", "fuse", "llm", "total"}
     assert t["llm"] >= 50
 
 
@@ -664,3 +664,164 @@ def test_stages_records_a_stage_that_raises():
         raise ValueError("boom")
 
     assert "search" in stages.done()
+
+
+# --- query rewriting before retrieval (Phase 7) --------------------------------------
+
+
+def embed_by_index(texts, kind):
+    """Vector i is [i, i, i]: the fake search can tell which text it got."""
+    assert kind == "query"
+    return [[float(i)] * 3 for i in range(len(texts))]
+
+
+def hit(faq_id: str, score: float) -> PgHit:
+    s = {x.faq_id: x for x in SOURCES}.get(faq_id)
+    content = f"{s.question}\n{s.answer}" if s else f"Q {faq_id}?\nA {faq_id}."
+    return PgHit(faq_id, 0, content, "pay", score)
+
+
+def search_per_text(results: dict[int, list[PgHit]], calls: list | None = None):
+    def search(vec, k, category):
+        if calls is not None:
+            calls.append((int(vec[0]), k, category))
+        return results[int(vec[0])][:k]
+
+    return search
+
+
+def run_rw(ask, rewrites, results, calls=None, k=3, rewrite_calls=None):
+    def rewrite_fn(text):
+        if rewrite_calls is not None:
+            rewrite_calls.append(text)
+        return rewrites
+
+    return answer(
+        "salary kab aayegi?",
+        k=k,
+        embed_fn=embed_by_index,
+        search_fn=search_per_text(results, calls),
+        ask_fn=ask,
+        rewrite_fn=rewrite_fn,
+    )
+
+
+def test_rewrite_finds_a_faq_the_original_missed():
+    """Original: f24 then f99. Rewrite: f05 first. Fused top 2 has both firsts."""
+    ask = Calls(ans(True, ["f05"]))
+    results = {0: [hit("f24", 0.70), hit("f99", 0.65)], 1: [hit("f05", 0.80)]}
+
+    result = run_rw(ask, ["When is the salary paid?"], results, k=2)
+
+    assert {s.faq_id for s in result.sources} == {"f24", "f05"}
+
+
+def test_answer_prompt_gets_the_original_question_not_the_rewrite():
+    ask = Calls(ans(True, ["f05"]))
+    results = {0: [hit("f05", 0.70)], 1: [hit("f05", 0.80)]}
+
+    run_rw(ask, ["When is the salary paid?"], results)
+
+    prompt = ask.prompts[0][0]
+    assert "salary kab aayegi?" in prompt
+    assert "When is the salary paid?" not in prompt
+
+
+def test_embeds_original_and_rewrites_in_one_call_and_searches_each():
+    calls: list = []
+    embeds: list = []
+
+    def embed_fn(texts, kind):
+        embeds.append(list(texts))
+        return embed_by_index(texts, kind)
+
+    answer(
+        "salary kab aayegi?",
+        embed_fn=embed_fn,
+        search_fn=search_per_text({0: [hit("f05", 0.7)], 1: [], 2: []}, calls),
+        ask_fn=Calls(ans(True, ["f05"])),
+        rewrite_fn=lambda text: ["a", "b"],
+    )
+
+    assert embeds == [["salary kab aayegi?", "a", "b"]]
+    assert calls == [(0, 10, None), (1, 10, None), (2, 10, None)]  # top 10 each
+
+
+def test_no_rewrite_searches_the_original_alone_like_before():
+    calls: list = []
+    ask = Calls(ans(True, ["f05"]))
+    results = {0: [hit("f05", 0.80), hit("f24", 0.70)]}
+
+    result = run_rw(ask, [], results, calls=calls)
+
+    assert calls == [(0, 10, None)]
+    assert [s.faq_id for s in result.sources] == ["f05", "f24"]
+
+
+def test_a_rewrite_fn_that_raises_is_treated_as_no_rewrite():
+    def broken(text):
+        raise RuntimeError("rewriter bug")
+
+    result = answer(
+        "salary kab aayegi?",
+        embed_fn=embed_by_index,
+        search_fn=search_per_text({0: [hit("f05", 0.80)]}),
+        ask_fn=Calls(ans(True, ["f05"])),
+        rewrite_fn=broken,
+    )
+
+    assert result.outcome == "answered"
+
+
+def test_threshold_is_on_the_original_querys_best_cosine():
+    """A rewrite scoring high can't rescue an off-topic message: the refusal
+    threshold stays on what the user actually wrote."""
+    ask = Calls(ans(True, ["f05"]))
+    results = {0: [hit("f05", SCORE_THRESHOLD - 0.01)], 1: [hit("f05", 0.95)]}
+
+    result = run_rw(ask, ["When is the salary paid?"], results)
+
+    assert result.outcome == "refused:low_score"
+    assert ask.prompts == []
+
+
+def test_a_low_rewrite_score_does_not_block_a_good_original():
+    ask = Calls(ans(True, ["f05"]))
+    results = {0: [hit("f05", 0.80)], 1: [hit("f24", 0.10)]}
+
+    assert run_rw(ask, ["drifted"], results).outcome == "answered"
+
+
+def test_returns_only_k_after_fusion():
+    results = {
+        0: [hit("f05", 0.8), hit("f24", 0.7), hit("f01", 0.6)],
+        1: [hit("f02", 0.8), hit("f03", 0.7)],
+    }
+
+    result = run_rw(Calls(ans(True, ["f05"])), ["x"], results, k=2)
+
+    assert len(result.sources) == 2
+
+
+def test_rewrite_and_fuse_are_timed():
+    results = {0: [hit("f05", 0.80)], 1: [hit("f05", 0.80)]}
+
+    t = run_rw(Calls(ans(True, ["f05"])), ["x"], results).timings_ms
+
+    assert {"rewrite", "embed", "search", "fuse", "llm", "guard", "total"} == set(t)
+
+
+def test_default_rewriter_is_rewrite_query(monkeypatch):
+    seen: list[str] = []
+    monkeypatch.setattr(
+        "ai_lab.rag.rewrite_query", lambda text, **kw: seen.append(text) or []
+    )
+
+    answer(
+        "salary kab aayegi?",
+        embed_fn=embed_by_index,
+        search_fn=search_per_text({0: [hit("f05", 0.80)]}),
+        ask_fn=Calls(ans(True, ["f05"])),
+    )
+
+    assert seen == ["salary kab aayegi?"]

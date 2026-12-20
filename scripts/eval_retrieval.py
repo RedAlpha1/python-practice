@@ -37,6 +37,7 @@ from ai_lab.evals.retrieval import (
     rank_of,
     score,
 )
+from ai_lab.evals.suite_rag import REWRITE_CACHE_PATH
 from ai_lab.faq import Faq, load_faqs
 from ai_lab.fusion import RRF_TOP_N, rrf
 from ai_lab.llm import embed
@@ -47,7 +48,8 @@ from ai_lab.vectors import search
 
 # Committed like the other eval caches: the rewrites are part of the result,
 # worth reading in review, and a rerun must not spend quota or change them.
-REWRITE_CACHE = Path("data/evals/cache/rewrite.jsonl")
+# Shared with the RAG eval.
+REWRITE_CACHE = REWRITE_CACHE_PATH
 RERANK_CACHE = Path("data/evals/cache/rerank.jsonl")
 
 

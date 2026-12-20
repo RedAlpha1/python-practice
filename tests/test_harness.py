@@ -380,3 +380,48 @@ def test_call_with_quota_waits_on_short_429_stops_on_daily_cap():
 
     result, stop = h.call_with_quota(capped, where="x", sleep=slept.append)
     assert result is None and stop is not None and "quota" in stop
+
+
+# --- RagSystem and Phase 7 retrieval ----------------------------------------------
+
+
+def test_rag_config_names_the_retrieval():
+    """Results made with embeddings-only retrieval must not count for rewrite
+    retrieval: the record key is built from this config."""
+    from ai_lab.rag import RETRIEVAL
+
+    assert suite_rag.RagSystem(legacy_path=None).config()["retrieval"] == RETRIEVAL
+
+
+def test_rag_legacy_cache_is_not_read_for_new_retrieval(tmp_path):
+    """The old cache's key has no retrieval field: reading it would replay
+    answers from the old retrieval as if they were new."""
+    from ai_lab.evals import rag as rag_eval
+
+    system = suite_rag.RagSystem(legacy_path=tmp_path / "missing.jsonl")
+    fields = ("prompt_version", "model", "embed_model", "threshold", "k")
+    parts = {f: system.config()[f] for f in fields}
+    key = rag_eval.cache_key(RAG_CASE.inputs["query"], 0, **parts)
+    system.__dict__["_legacy"] = {key: {"outcome": "answered", "answer": "old"}}
+
+    assert system.legacy(RAG_CASE, 0) is None
+
+
+def test_rag_default_answer_uses_the_eval_rewrite_cache(monkeypatch):
+    seen: dict = {}
+
+    def fake_answer(text, k, rewrite_fn):
+        seen["rewrite_fn"] = rewrite_fn
+        raise RuntimeError("stop here")
+
+    monkeypatch.setattr(suite_rag, "answer", fake_answer)
+    calls: list = []
+    monkeypatch.setattr(
+        suite_rag, "rewrite_query", lambda text, **kw: calls.append(kw) or []
+    )
+
+    with pytest.raises(RuntimeError):
+        suite_rag.RagSystem(legacy_path=None).run(RAG_CASE)
+    seen["rewrite_fn"]("q")
+
+    assert calls == [{"cache_path": suite_rag.REWRITE_CACHE_PATH}]
