@@ -93,15 +93,6 @@ class RagAnswer(BaseModel):
             "or if you are unsure"
         )
     )
-    # Default False: answers cached before this field existed still parse.
-    partial: bool = Field(
-        default=False,
-        description=(
-            "true if the sources answer only part of the question: answer that "
-            "part; the app adds a line pointing to support for the rest. false "
-            "for a full answer or a refusal"
-        ),
-    )
     answer: str = Field(
         description=(
             "the reply to the user, in the same language as the question, 1-3 "
@@ -155,14 +146,7 @@ sources in the user message.
   policies from your own knowledge, even if you think they are true.
 - Put the id of every source you used in "citations", e.g. ["f05"]. Cite only
   ids that appear in a <source id="..."> tag.
-- If the sources answer only part of the question, answer that part from the
-  sources, set "answerable" to true and "partial" to true, and cite them. Don't
-  suggest contacting support for the rest: the app adds the support line.
-- If a source gives a complete list (every city we hire in, every document
-  needed) and the thing asked about is not in it, that answers the question:
-  say it is not in the list and give the list, with "answerable" true and that
-  source cited.
-- If the sources answer none of the question, set "answerable" to false, leave
+- If the sources do not answer the question, set "answerable" to false, leave
   "citations" empty, and say in one short sentence, in the question's
   language, that the FAQ doesn't cover it. Don't suggest contacting support and don't give any contact details:
   the app adds the support line itself.
@@ -181,10 +165,7 @@ sources in the user message.
 RULES_AGAIN = """[RULES AGAIN]
 - Only facts from the sources above.
 - Cite every source id you used.
-- Sources answer part of it: answer that part, "partial": true, cite them.
-- A complete list in a source that doesn't include what was asked answers it:
-  say it isn't included and give the list.
-- Sources answer none of it, or unsure: "answerable": false, no citations.
+- Not answered by the sources, or unsure: "answerable": false, no citations.
 - Same language as the question, refusals too: English -> English,
   Hinglish -> Hinglish, Devanagari -> Devanagari. Translate the facts;
   don't copy English source sentences."""
@@ -282,12 +263,11 @@ def check_citations(result: RagAnswer, retrieved_ids: Sequence[str]) -> RagAnswe
 
 
 def with_support_line(result: RagAnswer) -> RagAnswer:
-    """A refusal or a partial answer gets SUPPORT_LINE appended, so the user
-    always has somewhere to go for what the FAQ doesn't cover.
+    """A refusal gets SUPPORT_LINE appended, so the user always has somewhere to go.
 
-    Full answers are returned unchanged. Safe to call twice: the line is added once.
+    Answers are returned unchanged. Safe to call twice: the line is added once.
     """
-    if (result.answerable and not result.partial) or SUPPORT_LINE in result.answer:
+    if result.answerable or SUPPORT_LINE in result.answer:
         return result
     answer = f"{result.answer.strip()} {SUPPORT_LINE}".strip()
     return result.model_copy(update={"answer": answer})

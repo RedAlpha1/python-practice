@@ -267,7 +267,7 @@ def test_every_real_faq_round_trips_through_faq_text():
 def test_every_field_has_a_description_in_the_schema():
     props = RagAnswer.model_json_schema()["properties"]
 
-    assert set(props) == {"answerable", "partial", "answer", "citations"}
+    assert set(props) == {"answerable", "answer", "citations"}
     for name, prop in props.items():
         assert len(prop.get("description", "")) > 20, name
     assert "empty if answerable is false" in props["citations"]["description"]
@@ -825,58 +825,3 @@ def test_default_rewriter_is_rewrite_query(monkeypatch):
     )
 
     assert seen == ["salary kab aayegi?"]
-
-
-# --- partial answers and complete lists (Phase 7 answer prompt) -----------------------
-
-
-def partial(
-    citations: list[str], answer: str = "Salary 7 tareekh ko aati hai."
-) -> RagAnswer:
-    return RagAnswer(
-        answerable=True, partial=True, answer=answer, citations=tuple(citations)
-    )
-
-
-def test_partial_answer_gets_the_support_line_from_code():
-    out = with_support_line(partial(["f05"]))
-
-    assert out.answer == f"Salary 7 tareekh ko aati hai. {SUPPORT_LINE}"
-    assert out.citations == ("f05",)
-
-
-def test_full_answer_still_has_no_support_line():
-    assert with_support_line(ans(True, ["f05"])).answer == "7 tareekh ko."
-
-
-def test_partial_support_line_is_added_once():
-    once = with_support_line(partial(["f05"]))
-
-    assert with_support_line(once).answer.count(SUPPORT_LINE) == 1
-
-
-def test_partial_defaults_to_false_so_old_answers_still_parse():
-    old = {"answerable": True, "answer": "7 tareekh ko.", "citations": ["f05"]}
-
-    assert RagAnswer.model_validate(old).partial is False
-
-
-def test_partial_answer_through_answer_is_answered_with_support_line():
-    result = run(Calls(reply=partial(["f05"])))
-
-    assert result.outcome == "answered"
-    assert result.answer.answer.endswith(SUPPORT_LINE)
-    assert result.answer.citations == ("f05",)
-
-
-def test_partial_still_needs_citations():
-    with pytest.raises(CitationError):
-        check_citations(partial([]), ["f05"])
-
-
-def test_rules_allow_partial_answers_and_answer_from_complete_lists():
-    for text in (RULES, RULES_AGAIN):
-        assert "partial" in text
-        assert "complete list" in text.lower()
-    schema = RagAnswer.model_json_schema()["properties"]
-    assert "support" in schema["partial"]["description"]
