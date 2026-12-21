@@ -29,6 +29,11 @@ rerank = [
     "torch>=2.16.0",
     "transformers>=5.27.1",
 ]
+langchain = [
+    "langchain-core==1.9.6",
+    "langchain-google-genai==4.4.3",  # last release that accepts google-genai 2.x (4.5+ needs 3.x)
+    "langchain-postgres==0.0.19",
+]
 
 [build-system]
 requires = ["uv_build>=0.13.1,<0.14.0"]
@@ -41,3 +46,8 @@ dev = [
     "pytest>=9.1.1",
     "ruff>=0.17.1",
 ]
+
+[tool.uv]
+# langchain-postgres 0.0.19 declares pgvector<0.4; production needs >=0.5.1.
+# It only imports pgvector.sqlalchemy.Vector, which 0.5 still ships (checked).
+override-dependencies = ["pgvector>=0.5.1"]
