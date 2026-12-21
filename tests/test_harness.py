@@ -380,3 +380,116 @@ def test_call_with_quota_waits_on_short_429_stops_on_daily_cap():
 
     result, stop = h.call_with_quota(capped, where="x", sleep=slept.append)
     assert result is None and stop is not None and "quota" in stop
+
+
+# --- RagSystem and Phase 7 retrieval ----------------------------------------------
+
+
+def test_rag_config_names_the_retrieval():
+    """Results made with embeddings-only retrieval must not count for rewrite
+    retrieval: the record key is built from this config."""
+    from ai_lab.rag import RETRIEVAL
+
+    assert suite_rag.RagSystem(legacy_path=None).config()["retrieval"] == RETRIEVAL
+
+
+def test_rag_legacy_cache_is_not_read_for_new_retrieval(tmp_path):
+    """The old cache's key has no retrieval field: reading it would replay
+    answers from the old retrieval as if they were new."""
+    from ai_lab.evals import rag as rag_eval
+
+    system = suite_rag.RagSystem(legacy_path=tmp_path / "missing.jsonl")
+    fields = ("prompt_version", "model", "embed_model", "threshold", "k")
+    parts = {f: system.config()[f] for f in fields}
+    key = rag_eval.cache_key(RAG_CASE.inputs["query"], 0, **parts)
+    system.__dict__["_legacy"] = {key: {"outcome": "answered", "answer": "old"}}
+
+    assert system.legacy(RAG_CASE, 0) is None
+
+
+def test_rag_default_answer_uses_the_eval_rewrite_cache(monkeypatch):
+    seen: dict = {}
+
+    def fake_answer(text, k, rewrite_fn):
+        seen["rewrite_fn"] = rewrite_fn
+        raise RuntimeError("stop here")
+
+    monkeypatch.setattr(suite_rag, "answer", fake_answer)
+    calls: list = []
+    monkeypatch.setattr(
+        suite_rag, "rewrite_query", lambda text, **kw: calls.append(kw) or []
+    )
+
+    with pytest.raises(RuntimeError):
+        suite_rag.RagSystem(legacy_path=None).run(RAG_CASE)
+    seen["rewrite_fn"]("q")
+
+    assert calls == [{"cache_path": suite_rag.REWRITE_CACHE_PATH}]
+
+
+# --- case fingerprint stability ------------------------------------------------------
+
+
+def test_a_new_optional_query_field_at_its_default_leaves_the_case_unchanged():
+    """Adding an optional field to Query must not move the RAG case
+    fingerprint: that made the gate refuse to compare in Phase 7."""
+    from ai_lab.evals.retrieval import Query
+
+    class QueryPlus(Query):
+        future_field: str | None = None
+
+    base = Query(id="q1", query="salary kab", expected="f05", lang="hinglish")
+    plus = QueryPlus(**base.model_dump())
+
+    assert suite_rag.to_case(plus) == suite_rag.to_case(base)
+
+
+def test_a_field_set_away_from_its_default_is_in_the_labels():
+    from ai_lab.evals.retrieval import Query
+
+    q = Query(id="q1", query="x", expected="f05", lang="en", note="hi")
+
+    assert suite_rag.to_case(q).labels["note"] == "hi"
+    assert "key_facts" not in suite_rag.to_case(q).labels  # left at its default
+
+
+def test_rag_system_can_run_phase6_retrieval_for_a_baseline(monkeypatch):
+    """--rag-retrieval embeddings: no rewrite, recorded as such in the config."""
+    seen: dict = {}
+
+    def fake_answer(text, k, rewrite_fn):
+        seen["rewrites"] = rewrite_fn(text)
+        raise RuntimeError("stop here")
+
+    monkeypatch.setattr(suite_rag, "answer", fake_answer)
+    system = suite_rag.RagSystem(legacy_path=None, retrieval="embeddings")
+
+    with pytest.raises(RuntimeError):
+        system.run(RAG_CASE)
+
+    assert seen["rewrites"] == []
+    assert system.config()["retrieval"] == "embeddings"
+
+
+def test_rag_legacy_cache_is_read_for_phase6_retrieval(tmp_path):
+    from ai_lab.evals import rag as rag_eval
+
+    system = suite_rag.RagSystem(
+        legacy_path=tmp_path / "x.jsonl", retrieval="embeddings"
+    )
+    fields = ("prompt_version", "model", "embed_model", "threshold", "k")
+    parts = {f: system.config()[f] for f in fields}
+    key = rag_eval.cache_key(RAG_CASE.inputs["query"], 0, **parts)
+    system.__dict__["_legacy"] = {key: {"outcome": "answered", "answer": "old"}}
+
+    assert system.legacy(RAG_CASE, 0) == {
+        "outcome": "answered",
+        "answer": "old",
+        "sources": None,
+        "rejected": None,
+    }
+
+
+def test_rag_system_rejects_an_unknown_retrieval():
+    with pytest.raises(ValueError, match="retrieval"):
+        suite_rag.RagSystem(legacy_path=None, retrieval="bm25")

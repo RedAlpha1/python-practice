@@ -105,7 +105,7 @@ def report(samples: list[Sample], wall_s: float, concurrency: int) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n")[0])
     parser.add_argument("--url", default="http://127.0.0.1:8000")
     parser.add_argument("-n", type=int, default=20, help="requests per round")
     parser.add_argument("--concurrency", type=int, nargs="+", default=[1, 5])

@@ -23,3 +23,11 @@ def empty_db_url() -> str:
         admin.execute(f"DROP DATABASE IF EXISTS {TEST_DB} WITH (FORCE)")
         admin.execute(f"CREATE DATABASE {TEST_DB}")
     return make_conninfo(url, dbname=TEST_DB)
+
+
+@pytest.fixture(autouse=True)
+def no_live_rewrite(monkeypatch):
+    """answer() rewrites the question with an LLM by default. No test may make
+    that call: the rewriter returns [] (= search with the original) unless a
+    test passes its own rewrite_fn."""
+    monkeypatch.setattr("ai_lab.rag.rewrite_query", lambda text, **kw: [])

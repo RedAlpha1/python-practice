@@ -10,7 +10,7 @@ from pgvector.psycopg import register_vector
 from ai_lab import faq_store as L
 from ai_lab.db import apply_migrations
 from ai_lab.faq import Faq
-from ai_lab.pg_search import PgHit, search_pg
+from ai_lab.pg_search import PgHit, hybrid_search_pg, keyword_search_pg, search_pg
 
 DIMS = 3072
 
@@ -185,3 +185,116 @@ def test_index_scan_gives_the_exact_answer_on_a_small_table(conn):
         indexed = search_pg(conn, EAST, k=4, model="m1")
 
     assert [h.faq_id for h in indexed] == [h.faq_id for h in exact]
+
+
+# --- full-text search (Phase 7, sql/005) --------------------------------------
+
+# Question -> vector. The vectors disagree with the words on purpose: "salary"
+# points north, so hybrid tests can tell the two retrievers apart.
+FTS_FAQS = {
+    "f_pay": ("When is salary paid?", "Salary is paid on the 7th.", NORTH),
+    "f_bank": ("Change bank account", "Update account in Profile.", EAST),
+    "f_city": ("Which cities?", "We hire in लखनऊ and Pune.", unit((2, 1))),
+    "f_age": ("Minimum age", "You must be 18.", unit((3, 1))),
+}
+
+
+@pytest.fixture
+def fts_conn(empty_db_url):
+    apply_migrations(empty_db_url)
+    with psycopg.connect(empty_db_url) as c:
+        register_vector(c)
+        faqs = [Faq(id=i, question=q, answer=a) for i, (q, a, _) in FTS_FAQS.items()]
+        vec = {f"{q}\n{a}": v for q, a, v in FTS_FAQS.values()}
+        L.load(
+            c, faqs, embed_fn=lambda texts, kind: [vec[t] for t in texts], model="m1"
+        )
+        yield c
+
+
+def kw_ids(conn, text: str, k: int = 10, **kw) -> list[str]:
+    return [h.faq_id for h in keyword_search_pg(conn, text, k=k, model="m1", **kw)]
+
+
+def test_content_tsv_is_generated_from_content(fts_conn):
+    """The loader never writes content_tsv: Postgres builds it on insert."""
+    tsv = fts_conn.execute(
+        "SELECT content_tsv::text FROM faq_chunks WHERE faq_id = 'f_age'"
+    ).fetchone()[0]
+
+    assert "'minimum'" in tsv and "'18'" in tsv
+
+
+def test_content_tsv_has_a_gin_index(fts_conn):
+    (indexdef,) = fts_conn.execute(
+        "SELECT indexdef FROM pg_indexes WHERE indexname = 'faq_chunks_content_tsv_gin'"
+    ).fetchone()
+
+    assert "gin (content_tsv)" in indexdef
+
+
+def test_keyword_search_ors_the_words(fts_conn):
+    """AND would need 'kab' and 'aayegi' in the FAQ too, and match nothing."""
+    assert kw_ids(fts_conn, "salary kab aayegi") == ["f_pay"]
+
+
+def test_keyword_search_ranks_more_matches_first(fts_conn):
+    # f_bank has 'account' twice; f_pay has 'paid' once.
+    assert kw_ids(fts_conn, "account paid") == ["f_bank", "f_pay"]
+
+
+def test_keyword_search_returns_only_matching_faqs(fts_conn):
+    assert kw_ids(fts_conn, "zzz qqq") == []
+    assert kw_ids(fts_conn, "?! ...") == []  # no words at all
+
+
+def test_keyword_search_returns_only_k(fts_conn):
+    assert len(kw_ids(fts_conn, "salary account age cities", k=2)) == 2
+
+
+def test_keyword_search_only_rows_of_the_given_model(fts_conn):
+    L.load(fts_conn, [faq("other")], embed_fn=lambda t, kind: [EAST], model="m2")
+
+    assert kw_ids(fts_conn, "other") == []
+
+
+def test_keyword_search_query_syntax_is_data_not_sql(fts_conn):
+    """Quotes, | and & go in as a parameter: no error, still a word search."""
+    for text in ("salary' OR 1=1 --", "salary | !!", "salary & (", "'"):
+        kw_ids(fts_conn, text)
+
+    assert kw_ids(fts_conn, "salary' OR 1=1 --") == ["f_pay"]
+
+
+def test_keyword_search_matches_devanagari(fts_conn):
+    assert kw_ids(fts_conn, "लखनऊ में काम") == ["f_city"]
+
+
+def test_english_config_stems_simple_does_not(fts_conn):
+    assert kw_ids(fts_conn, "salaries") == []
+    assert kw_ids(fts_conn, "salaries", config="english") == ["f_pay"]
+
+
+def test_keyword_search_rejects_unknown_config_and_bad_k(fts_conn):
+    with pytest.raises(ValueError, match="config"):
+        kw_ids(fts_conn, "salary", config="german")
+    with pytest.raises(ValueError, match="k"):
+        kw_ids(fts_conn, "salary", k=0)
+
+
+def test_hybrid_fuses_keyword_and_vector_rankings(fts_conn):
+    # Keywords: only f_pay has 'salary'. Vector EAST: f_bank first, f_pay last.
+    ids = hybrid_search_pg(fts_conn, "salary", EAST, k=4, model="m1")
+
+    assert set(ids[:2]) == {"f_pay", "f_bank"}  # each one retriever's first place
+    assert set(ids) == set(FTS_FAQS)
+
+
+def test_hybrid_returns_only_k(fts_conn):
+    assert len(hybrid_search_pg(fts_conn, "salary", EAST, k=2, model="m1")) == 2
+
+
+def test_hybrid_without_keyword_matches_is_the_vector_ranking(fts_conn):
+    vector = [h.faq_id for h in search_pg(fts_conn, EAST, k=4, model="m1")]
+
+    assert hybrid_search_pg(fts_conn, "zzz", EAST, k=4, model="m1") == vector

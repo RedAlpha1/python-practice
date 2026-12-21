@@ -94,6 +94,19 @@ def test_keyword_rank_ties_keep_faq_order():
     assert E.keyword_rank("zzz", faqs) == ["a", "b"]
 
 
+def test_keyword_matches_keeps_only_faqs_sharing_a_word():
+    faqs = [faq("a", "salary date"), faq("b", "otp not coming"), faq("c", "otp")]
+
+    assert E.keyword_matches("otp coming", faqs) == ["b", "c"]
+
+
+def test_keyword_matches_empty_when_nothing_overlaps():
+    faqs = [faq("a", "x"), faq("b", "y")]
+
+    assert E.keyword_matches("zzz", faqs) == []
+    assert E.keyword_matches("the", faqs) == []  # only stopwords
+
+
 def test_score_recall_and_mrr():
     queries = [query("a"), query("b"), query("c")]
     rankings = [["a", "x", "y"], ["x", "x2", "b"], ["x", "y", "z", "c"]]
@@ -154,3 +167,82 @@ def test_threshold_cost_score_equal_to_cut_is_not_blocked():
     assert c.blocked == []
     assert c.let_through == ["r"]
     assert c.calls_saved == 0
+
+
+def test_old_queries_load_with_hard_set_defaults():
+    for q in E.load_queries():
+        assert q.kind is None and q.also == [] and q.split is None, q.id
+
+
+def test_hard_set_loads_and_every_id_exists():
+    ids = {f.id for f in load_faqs(FAQ_PATH)}
+    hard = E.load_queries(E.HARD_QUERIES_PATH)
+
+    assert hard
+    assert len({q.id for q in hard}) == len(hard)
+    for q in hard:
+        assert q.kind is not None and q.split is not None, q.id
+        assert (q.expected is None or q.expected in ids) and set(q.also) <= ids, q.id
+        assert q.expected not in q.also, q.id
+
+
+def test_also_only_on_two_topic_queries():
+    def hard(kind: str, also: list[str] | None = None) -> E.Query:
+        return E.Query.model_validate(
+            {
+                "id": "x",
+                "query": "q",
+                "expected": "f10",
+                "lang": "hinglish",
+                "split": "dev",
+                "kind": kind,
+                "also": also or [],
+            }
+        )
+
+    hard("two_topic", ["f02"])  # ok
+    with pytest.raises(ValueError):
+        hard("two_topic")  # two-topic needs its second FAQ
+    with pytest.raises(ValueError):
+        hard("messy", ["f02"])  # also without two_topic
+    with pytest.raises(ValueError):
+        hard("typo")  # not a known failure type
+
+
+def test_both_at_k_needs_expected_and_every_also_in_top_k():
+    def two(expected: str, also: list[str]) -> E.Query:
+        return E.Query(
+            id="t", query="q", expected=expected, lang="en", kind="two_topic", also=also
+        )
+
+    qs = [two("f10", ["f02"]), two("f06", ["f05"]), two("f19", ["f18"])]
+    rankings = [
+        ["f10", "f11", "f02", "f05"],  # both in top 3
+        ["f06", "f21", "f22", "f05"],  # expected at 1, also at 4: not solved
+        ["f17", "f18", "f20", "f19"],  # also in, expected out
+    ]
+    assert E.both_at_k(qs, rankings) == pytest.approx(1 / 3)
+
+
+def test_both_at_k_ignores_other_kinds_and_is_none_without_two_topic():
+    q = E.Query(id="t", query="q", expected="f05", lang="en", kind="messy")
+    assert E.both_at_k([q], [["f05"]]) is None
+
+
+def test_score_counts_a_two_topic_hit_on_any_needed_faq():
+    q = E.Query(
+        id="t", query="q", expected="f10", lang="en", kind="two_topic", also=["f02"]
+    )
+    s = E.score([q], [["f02", "f10", "f11"]])  # `also` first, expected second
+
+    assert s["recall@1"] == 1.0
+    assert s["mrr"] == 1.0
+
+
+def test_hard_set_has_enough_answerable_queries_per_kind_and_split():
+    hard = [q for q in E.load_queries(E.HARD_QUERIES_PATH) if q.expected is not None]
+    for kind in ("rare_term", "messy", "two_topic", "near_dup"):
+        dev = [q for q in hard if q.kind == kind and q.split == "dev"]
+        test = [q for q in hard if q.kind == kind and q.split == "test"]
+        assert len(dev) >= 4, (kind, "dev")
+        assert len(test) >= 2, (kind, "test")

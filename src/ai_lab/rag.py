@@ -1,8 +1,13 @@
 """Answer questions from the FAQ: retrieved sources in, cited answer out.
 
 Everything above answer() is pure: no database, no LLM. answer() wires it up:
-embed -> search_pg -> Source -> build_rag_prompt -> ask_structured ->
-check_citations -> with_support_line.
+rewrite -> embed -> search_pg -> rrf -> Source -> build_rag_prompt ->
+ask_structured -> check_citations -> with_support_line.
+
+Retrieval (Phase 7, docs/phase7-retrieval.md): the question is rewritten into
+1-3 English search queries; the original and every rewrite are searched, and
+the rankings fused with rrf(). The answer step still gets the ORIGINAL question,
+so the reply follows the user's language.
 
 Two kinds of failure, kept apart:
 - content ("I can't answer this"): no sources, bad JSON, bad citations. The
@@ -27,6 +32,7 @@ from psycopg_pool import ConnectionPool, PoolTimeout
 from pydantic import BaseModel, ConfigDict, Field
 
 from ai_lab.db import connect
+from ai_lab.fusion import RRF_TOP_N, rrf
 from ai_lab.llm import (
     LLMError,
     StructuredOutputError,
@@ -36,6 +42,8 @@ from ai_lab.llm import (
 )
 from ai_lab.output_guard import output_violations
 from ai_lab.pg_search import PgHit, search_pg
+from ai_lab.rewrite import PROMPT_VERSION as REWRITE_PROMPT_VERSION
+from ai_lab.rewrite import REWRITE_MODEL, rewrite_query
 from ai_lab.safety import escape_tags
 
 logger = logging.getLogger(__name__)
@@ -269,6 +277,16 @@ def with_support_line(result: RagAnswer) -> RagAnswer:
 
 EmbedFn = Callable[..., list[list[float]]]
 SearchFn = Callable[[list[float], int, str | None], list[PgHit]]
+RewriteFn = Callable[[str], list[str]]
+
+# What answer() retrieves with. Part of the eval config: results made with an
+# older retrieval must not be reused for this one.
+RETRIEVAL: dict[str, Any] = {
+    "method": "orig+rewrite rrf",
+    "rewrite_model": REWRITE_MODEL,
+    "rewrite_prompt": REWRITE_PROMPT_VERSION,
+    "rrf_top_n": RRF_TOP_N,
+}
 AskFn = Callable[..., tuple[RagAnswer, Any]]
 
 Outcome = Literal[
@@ -368,6 +386,32 @@ def pooled_search(pool: ConnectionPool) -> SearchFn:
     return search
 
 
+def _rewrite(rewrite_fn: RewriteFn, question: str) -> list[str]:
+    """rewrite_query never raises; a swapped-in rewrite_fn might. Either way a
+    failed rewrite means: search with the original alone."""
+    try:
+        return rewrite_fn(question)
+    except Exception as e:  # noqa: BLE001  # rewriting must not break answering
+        logger.warning("rag rewrite failed, searching with the original: %r", e)
+        return []
+
+
+def _fuse(per_text: list[list[PgHit]], k: int) -> list[PgHit]:
+    """rrf() over each text's FAQ ranking (original first), top k, as hits.
+
+    One FAQ can come back from several searches: its hit is taken from the
+    first search that found it, so the original's own row wins when it has one.
+    """
+    best: dict[str, PgHit] = {}
+    rankings: list[list[str]] = []
+    for hits in per_text:
+        # dict.fromkeys: one entry per FAQ (best chunk first); rrf() rejects repeats.
+        rankings.append(list(dict.fromkeys(h.faq_id for h in hits)))
+        for h in hits:
+            best.setdefault(h.faq_id, h)
+    return [best[i] for i in rrf(rankings, top_n=RRF_TOP_N)[:k]]
+
+
 def _sources(hits: list[PgHit]) -> tuple[Source, ...]:
     """Bad rows are skipped and logged: one corrupt FAQ shouldn't take down
     every answer. If all are bad, the result is "no sources"."""
@@ -426,6 +470,7 @@ def answer(
     embed_fn: EmbedFn = embed,
     search_fn: SearchFn = _search_db,
     ask_fn: AskFn = ask_structured,
+    rewrite_fn: RewriteFn | None = None,
 ) -> RagResult:
     """Answer from the FAQ, with citations.
 
@@ -441,36 +486,56 @@ def answer(
     record of the Gemini call (call_context), so a bad answer can be traced to
     retrieval (wrong sources) or to the prompt (right sources, wrong answer).
 
-    embed_fn / search_fn / ask_fn are swappable for tests.
+    Retrieval: rewrite the question (never fails: [] means none), embed the
+    original and each rewrite in one call, search top RRF_TOP_N per vector,
+    fuse with rrf(), keep the top k. A Source's score is the cosine against
+    the text that found it: for logs only.
+
+    embed_fn / search_fn / ask_fn / rewrite_fn are swappable for tests.
+    rewrite_fn None means rewrite_query, looked up at call time (tests patch it).
     """
     stages = Stages()
+    with stages("rewrite"):
+        rewrites = _rewrite(rewrite_fn or rewrite_query, question)
     try:
         with stages("embed"):
-            [vec] = embed_fn([question], kind="query")
+            vecs = embed_fn([question, *rewrites], kind="query")
     except LLMError as e:
         logger.warning("rag unavailable stage=embed status=%s: %s", e.status, e)
         raise RagUnavailable("embed", e, stages.done()) from e
     try:
         with stages("search"):
-            hits = search_fn(vec, k, category)
+            depth = max(k, RRF_TOP_N)
+            per_text = [search_fn(v, depth, category) for v in vecs]
     # PoolTimeout (every pooled connection busy) subclasses psycopg.Error today;
     # named anyway so the 503 doesn't depend on that, and a test pins it.
     except (PoolTimeout, psycopg.Error) as e:
         logger.warning("rag unavailable stage=search: %r", e)
         raise RagUnavailable("search", e, stages.done()) from e
+    with stages("fuse"):
+        hits = _fuse(per_text, k)
 
     sources = _sources(hits)
     ids = [s.faq_id for s in sources]
     scores = [round(s.score, 4) for s in sources]
-    logger.info("rag retrieved ids=%s scores=%s category=%s", ids, scores, category)
+    logger.info(
+        "rag retrieved ids=%s scores=%s category=%s rewrites=%s",
+        ids,
+        scores,
+        category,
+        rewrites,
+    )
 
     if not sources:
         return _done(FALLBACK, "fallback:no_sources", sources, stages)
 
-    # max(), not sources[0]: search_pg sorts best-first today, but an HNSW scan
+    # On the ORIGINAL question's own search, not the fused list: RRF scores are
+    # ranks, not similarities, and a rewrite's high cosine must not rescue an
+    # off-topic message. Same number as before rewriting existed.
+    # max(), not [0]: search_pg sorts best-first today, but an HNSW scan
     # with iterative_scan = relaxed_order can return rows slightly out of order
     # (Document/pgvector.md). max() costs nothing and doesn't depend on that.
-    top = max(s.score for s in sources)
+    top = max((h.score for h in per_text[0]), default=float("-inf"))
     # <, not <=: a score exactly at the cut goes to the LLM. Same rule as Phase 3
     # and threshold_cost(), and in doubt option B lets the model decide.
     if top < SCORE_THRESHOLD:
@@ -488,6 +553,7 @@ def answer(
                 prompt_version=PROMPT_VERSION,
                 retrieved=ids,
                 scores=scores,
+                rewrites=rewrites,
             ),
         ):
             result, _ = ask_fn(p.prompt, RagAnswer, system=p.system)

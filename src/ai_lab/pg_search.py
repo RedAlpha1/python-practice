@@ -1,7 +1,15 @@
-"""Top-k FAQ search inside Postgres, the database version of vectors.search()."""
+"""FAQ search inside Postgres: vector (search_pg), keyword (keyword_search_pg),
+and both fused (hybrid_search_pg).
+
+In production: search_pg only (rag.answer()).
+keyword_search_pg and hybrid_search_pg: EVALUATED, NOT USED. On the Phase 7
+hard set, hybrid tied plain embeddings (recall@1 0.76 vs 0.79): Hinglish shares
+few words with the English FAQ. See docs/phase7-retrieval.md.
+"""
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import LiteralString
 
 import numpy as np
 import psycopg
@@ -9,6 +17,7 @@ from pgvector import HalfVector
 from psycopg import sql
 
 from ai_lab.config import get_settings
+from ai_lab.fusion import RRF_TOP_N, rrf
 
 # Tables search_pg may read. poisoned_faq_chunks is a copy of faq_chunks with
 # some FAQs replaced by poisoned versions, for the injection eval (RAG Task 4,
@@ -81,3 +90,87 @@ def search_pg(
     params = {"q": HalfVector(q), "model": model, "k": k, "category": category}
     rows = conn.execute(composed, params).fetchall()
     return [PgHit(f, c, text, cat, float(s)) for f, c, text, cat, s in rows]
+
+
+# tsvector expression per text-search config: the stored, indexed column for
+# 'simple' (sql/005), computed per row for 'english' (no index: fine for a
+# 30-FAQ comparison, a full scan at scale). An allowlist, not free text: the
+# expression goes into SQL. The query side gets the same config, or stemmed
+# document words and unstemmed query words never line up.
+FTS_CONFIGS: dict[str, LiteralString] = {
+    "simple": "content_tsv",
+    "english": "to_tsvector('english', content)",
+}
+
+# plainto_tsquery joins words with AND: "salary kab aayegi" would need all three
+# words in the FAQ. Swap & for | to OR them. plainto_tsquery does the escaping
+# first, so quotes, | or & typed by the user stay plain text.
+#
+# One row per FAQ: its best chunk's ts_rank. ts_rank counts how often and how
+# close query words appear; it has no IDF, so a common word like "the" (kept by
+# 'simple') counts as much as "salary". faq_id breaks ties: stable order.
+KEYWORD_SQL = """
+WITH q AS (
+    SELECT replace(plainto_tsquery(%(config)s::regconfig, %(text)s)::text,
+                   '&', '|')::tsquery AS q
+)
+SELECT faq_id, max(ts_rank({tsv}, q.q)) AS score
+FROM faq_chunks, q
+WHERE model = %(model)s AND {tsv} @@ q.q
+GROUP BY faq_id
+ORDER BY score DESC, faq_id
+LIMIT %(k)s
+"""
+
+
+@dataclass(frozen=True)
+class KeywordHit:
+    faq_id: str
+    score: float  # ts_rank: comparable within one query only
+
+
+def keyword_search_pg(
+    conn: psycopg.Connection,
+    text: str,
+    k: int,
+    model: str | None = None,
+    config: str = "simple",
+) -> list[KeywordHit]:
+    """FAQs sharing at least one word with `text`, best ts_rank first, at most k.
+
+    Only matching FAQs come back: no shared word, no row. That is what rrf()
+    needs, since an unranked FAQ must contribute nothing. `model` only picks
+    which copy of each row to read; the words are the same for every model.
+    """
+    if k < 1:
+        raise ValueError(f"k must be at least 1, got {k}")
+    if config not in FTS_CONFIGS:
+        raise ValueError(f"config must be one of {sorted(FTS_CONFIGS)}, got {config!r}")
+    model = get_settings().embed_model if model is None else model
+    query = sql.SQL(KEYWORD_SQL).format(tsv=sql.SQL(FTS_CONFIGS[config]))
+    params = {"text": text, "config": config, "model": model, "k": k}
+    return [KeywordHit(f, float(s)) for f, s in conn.execute(query, params)]
+
+
+def hybrid_search_pg(
+    conn: psycopg.Connection,
+    text: str,
+    query: Sequence[float] | np.ndarray,
+    k: int,
+    model: str | None = None,
+    config: str = "simple",
+) -> list[str]:
+    """FAQ ids from keyword and vector search fused with rrf(), best first, at most k.
+
+    Each retriever hands over its top RRF_TOP_N. Keywords go first, so on an RRF
+    tie the keyword side's order wins (same as the in-Python eval). Ids only:
+    RRF scores mean nothing outside one fusion, so there is no score to return.
+    """
+    if k < 1:
+        raise ValueError(f"k must be at least 1, got {k}")
+    words = [h.faq_id for h in keyword_search_pg(conn, text, RRF_TOP_N, model, config)]
+    # dict.fromkeys: one entry per FAQ, best chunk first. rrf() rejects repeats.
+    vector = list(
+        dict.fromkeys(h.faq_id for h in search_pg(conn, query, RRF_TOP_N, model))
+    )
+    return rrf([words, vector])[:k]

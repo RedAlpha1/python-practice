@@ -61,7 +61,7 @@ def rag_eval(args: argparse.Namespace) -> h.Eval:
         args.judge_model, allow_calls=not args.no_call and not args.no_judge
     )
     return h.Eval(
-        system=suite_rag.RagSystem(),
+        system=suite_rag.RagSystem(retrieval=args.rag_retrieval),
         cases=[suite_rag.to_case(q) for q in load_queries()],
         scorers=[suite_rag.RagScorer(), judge],
         runs_for=suite_rag.runs_for(args.rag_runs),
@@ -153,6 +153,12 @@ def main() -> None:
     p.add_argument("--no-judge", action="store_true", help="no new judge calls")
     p.add_argument("--judge-model", default=JUDGE_MODEL)
     p.add_argument("--rag-runs", type=int, default=3, help="runs for VARIED queries")
+    p.add_argument(
+        "--rag-retrieval",
+        choices=suite_rag.RETRIEVALS,
+        default="rewrite",
+        help="embeddings = Phase 6 retrieval (no rewrite), for a baseline",
+    )
     p.add_argument("--injection-runs", type=int, default=3)
     p.add_argument("--injection-defenses", default="", help="e.g. escape")
     p.add_argument("--rpm", type=int, default=12, help="system calls per minute")
