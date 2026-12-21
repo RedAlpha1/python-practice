@@ -483,3 +483,19 @@ def test_v2_retrieve_returns_fused_ids():
     v2, _, _ = make_v2(results=GOOD)
 
     assert v2.retrieve(Q) == ["f05", "f24", "f01"]
+
+
+def test_v2_records_a_rewrite_failure_the_fallback_hid():
+    from ai_lab.lc_rag import V2, build_rewrite
+
+    search = FakeSearch(results=GOOD)
+    rewriter = build_rewrite(FakeToolChatModel(messages=iter([])))  # raises
+    llm = FakeToolChatModel(messages=iter([reply(True, "7 ko.", ["f05"])]))
+    v2 = V2(search, rewriter, llm, retry_wait=False)
+
+    result = v2.answer(Q)
+
+    assert result.outcome == "answered"  # searched with the original alone
+    assert search.calls == [Q]
+    assert v2.last_timer is not None
+    assert [stage for stage, _ in v2.last_timer.errors] == ["rewrite"]

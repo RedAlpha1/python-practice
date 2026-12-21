@@ -230,13 +230,18 @@ class StageTimer(BaseCallbackHandler):
 
     def __init__(self) -> None:
         self.ms: dict[str, float] = {}
+        # (stage, error) for every failed run, including ones a fallback or
+        # retry then hid: V2's rewrite falls back to [] without a trace.
+        self.errors: list[tuple[str, str]] = []
         self._started: dict[UUID, tuple[str, float]] = {}
 
     def _start(self, stage: str, run_id: UUID) -> None:
         self._started[run_id] = (stage, time.perf_counter())
 
-    def _end(self, run_id: UUID) -> None:
+    def _end(self, run_id: UUID, error: BaseException | None = None) -> None:
         stage, t = self._started.pop(run_id)
+        if error is not None:
+            self.errors.append((stage, f"{type(error).__name__}: {error}"))
         elapsed = round((time.perf_counter() - t) * 1000, 1)
         self.ms[stage] = round(self.ms.get(stage, 0.0) + elapsed, 1)
 
@@ -247,7 +252,7 @@ class StageTimer(BaseCallbackHandler):
         self._end(run_id)
 
     def on_retriever_error(self, error, *, run_id, **kwargs: Any) -> None:
-        self._end(run_id)
+        self._end(run_id, error)
 
     def on_chat_model_start(self, serialized, messages, *, run_id, **kwargs) -> None:
         tags = kwargs.get("tags") or []
@@ -257,7 +262,7 @@ class StageTimer(BaseCallbackHandler):
         self._end(run_id)
 
     def on_llm_error(self, error, *, run_id, **kwargs: Any) -> None:
-        self._end(run_id)
+        self._end(run_id, error)
 
 
 @dataclass
@@ -467,6 +472,9 @@ class V2:
     search_attempts: int = 3
     retry_wait: bool = True
     chain: Runnable[dict, RagResult] = field(init=False)
+    # The StageTimer of the last answer() call: its .errors shows failures the
+    # chain recovered from (a rewrite that fell back to []).
+    last_timer: "StageTimer | None" = field(init=False, default=None)
 
     def __post_init__(self) -> None:
         self._search = self.search.with_retry(
@@ -523,14 +531,19 @@ class V2:
         outcome, shown, rejected = _check(result, [s.faq_id for s in sources], sources)
         return done(shown, outcome, rejected)
 
-    def retrieve(self, question: str) -> list[str]:
+    def retrieve(
+        self, question: str, config: RunnableConfig | None = None
+    ) -> list[str]:
         """Fused FAQ ids, best first: for the hard-set retrieval eval."""
-        rewrites = self.rewriter.invoke(question)
-        per_text = self._search_all({"question": question, "rewrites": rewrites}, {})
+        config = config or {}
+        rewrites = self.rewriter.invoke(question, config)
+        per_text = self._search_all(
+            {"question": question, "rewrites": rewrites}, config
+        )
         return [d.metadata["faq_id"] for d in rrf_docs(per_text, self.k)]
 
     def answer(self, question: str) -> RagResult:
-        timer = StageTimer()
+        timer = self.last_timer = StageTimer()
         t = time.perf_counter()
 
         def ms() -> dict[str, float]:
