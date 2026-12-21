@@ -10,6 +10,7 @@ from langchain_core.embeddings import DeterministicFakeEmbedding
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.outputs import ChatResult
+from langchain_core.retrievers import BaseRetriever
 from langchain_core.vectorstores import InMemoryVectorStore
 from pydantic import Field
 
@@ -191,3 +192,294 @@ def test_v1_does_not_check_citations():
 
     assert result.outcome == "answered"
     assert result.answer.citations == ("f99",)
+
+
+# --- models -------------------------------------------------------------------
+
+
+def test_v1_uses_production_answer_model_with_langchain_defaults():
+    from ai_lab.config import get_settings
+    from ai_lab.lc_rag import chat_model
+
+    llm = chat_model()
+
+    assert llm.model == get_settings().default_model  # the model answer() uses
+    # LangChain's default is 0.7, but it unsets it for Gemini 3+ models: the
+    # model's own default, the same as production sends.
+    assert llm.temperature is None
+    assert (llm.max_retries, llm.timeout) == (6, None)
+
+
+def test_v2_uses_production_settings():
+    from ai_lab.config import get_settings
+    from ai_lab.lc_rag import faithful_chat_model
+
+    s = get_settings()
+    llm = faithful_chat_model()
+
+    assert llm.model == s.default_model
+    assert llm.temperature is None  # the model's own default, as ask_structured
+    assert (llm.max_retries, llm.timeout) == (3, s.request_timeout_s)
+    assert llm.max_output_tokens == s.max_tokens
+
+
+# --- V2 pieces ----------------------------------------------------------------
+
+
+def test_rewrite_prompt_renders_like_rewrite_py():
+    from ai_lab.lc_rag import REWRITE_PROMPT
+    from ai_lab.rewrite import SYSTEM, TEMPLATE
+
+    system, human = REWRITE_PROMPT.format_messages(text="slry kb")
+
+    assert (system.content, human.content) == (SYSTEM, TEMPLATE.format(text="slry kb"))
+
+
+def tool_reply(name: str, args: dict[str, Any]) -> AIMessage:
+    return AIMessage(
+        content="", tool_calls=[{"name": name, "args": args, "id": "call_1"}]
+    )
+
+
+def test_build_rewrite_cleans_the_queries():
+    from ai_lab.lc_rag import build_rewrite
+
+    queries = ["When is salary paid?", " when is salary paid? ", "slry kb", ""]
+    llm = FakeToolChatModel(
+        messages=iter([tool_reply("Rewrites", {"queries": queries})])
+    )
+
+    assert build_rewrite(llm).invoke("slry kb") == ["When is salary paid?"]
+
+
+def test_build_rewrite_returns_nothing_on_error():
+    from ai_lab.lc_rag import build_rewrite
+
+    llm = FakeToolChatModel(messages=iter([]))  # raises when asked
+
+    assert build_rewrite(llm).invoke("slry kb") == []
+
+
+@pytest.mark.parametrize(
+    "rankings",
+    [
+        [["f01", "f05", "f09"]],
+        [["f01", "f05", "f09"], ["f05", "f24", "f01"]],
+        [["f09", "f01"], ["f05", "f24"], ["f24", "f09", "f05"]],
+        [["f01", "f05"], ["f05", "f01"]],  # a tie: first seen wins, as rrf()
+    ],
+)
+def test_rrf_docs_matches_production_rrf(rankings):
+    from ai_lab.fusion import RRF_TOP_N, rrf
+    from ai_lab.lc_rag import rrf_docs
+
+    by_id = {d.metadata["faq_id"]: d for d in faq_documents(FAQS)}
+    per_text = [[by_id[i] for i in r] for r in rankings]
+
+    got = [d.metadata["faq_id"] for d in rrf_docs(per_text, k=3)]
+
+    assert got == rrf(rankings, top_n=RRF_TOP_N)[:3]
+
+
+def test_rrf_docs_keeps_the_originals_hit():
+    from ai_lab.lc_rag import rrf_docs
+
+    doc = faq_documents(FAQS)[0]
+    first = doc.model_copy(update={"metadata": {**doc.metadata, "score": 0.8}})
+    later = doc.model_copy(update={"metadata": {**doc.metadata, "score": 0.5}})
+
+    assert rrf_docs([[first], [later]], k=3)[0].metadata["score"] == 0.8
+
+
+# --- V2 chain -----------------------------------------------------------------
+
+
+class FakeSearch(BaseRetriever):
+    """Fixed (faq_id, cosine) results per query text, or an error to raise."""
+
+    results: dict[str, list[tuple[str, float]]] = Field(default_factory=dict)
+    error: Exception | None = None
+    calls: list[str] = Field(default_factory=list)
+
+    def _get_relevant_documents(self, query: str, *, run_manager: Any) -> list:
+        self.calls.append(query)
+        if self.error is not None:
+            raise self.error
+        by_id = {d.metadata["faq_id"]: d for d in faq_documents(FAQS)}
+        return [
+            by_id[i].model_copy(update={"metadata": {**by_id[i].metadata, "score": s}})
+            for i, s in self.results.get(query, [])
+        ]
+
+
+class FailingChatModel(FakeToolChatModel):
+    error: Exception
+
+    def _generate(self, *args: Any, **kwargs: Any) -> ChatResult:
+        raise self.error
+
+
+def make_v2(
+    *replies: AIMessage,
+    results: dict[str, list[tuple[str, float]]] | None = None,
+    rewrites: list[str] | None = None,
+    search_error: Exception | None = None,
+    llm: FakeToolChatModel | None = None,
+):
+    from langchain_core.runnables import RunnableLambda
+
+    from ai_lab.lc_rag import V2
+
+    search = FakeSearch(results=results or {}, error=search_error)
+    llm = llm or FakeToolChatModel(messages=iter(replies))
+    rewriter = RunnableLambda(lambda _: list(rewrites or []))
+    return V2(search, rewriter, llm, retry_wait=False), search, llm
+
+
+Q = "salary kab milegi"
+GOOD = {Q: [("f05", 0.80), ("f24", 0.70), ("f01", 0.66), ("f09", 0.64)]}
+
+
+def test_v2_answers_with_the_original_question_and_fused_sources():
+    v2, search, llm = make_v2(
+        reply(True, "7 tareekh ko.", ["f05"]),
+        results={**GOOD, "When is salary paid?": [("f05", 0.9), ("f09", 0.8)]},
+        rewrites=["When is salary paid?"],
+    )
+
+    result = v2.answer(Q)
+
+    assert search.calls == [Q, "When is salary paid?"]  # original first
+    assert result.outcome == "answered"
+    assert [s.faq_id for s in result.sources] == ["f05", "f09", "f24"]
+    assert result.sources[0].score == 0.80  # the original's own hit
+    expected = build_rag_prompt(Q, list(result.sources))
+    assert (llm.seen[0][0].content, llm.seen[0][1].content) == (
+        expected.system,
+        expected.prompt,
+    )
+    assert {"retrieve", "llm", "total"} <= set(result.timings_ms)
+
+
+def test_v2_low_score_refuses_without_calling_the_model():
+    v2, _, llm = make_v2(
+        results={"weather?": [("f09", 0.55)], "What is the weather?": [("f09", 0.9)]},
+        rewrites=["What is the weather?"],  # a rewrite's cosine can't rescue it
+    )
+
+    result = v2.answer("weather?")
+
+    assert result.outcome == "refused:low_score"
+    assert llm.seen == []
+
+
+def test_v2_no_sources_falls_back():
+    v2, _, llm = make_v2(results={})
+
+    assert v2.answer(Q).outcome == "fallback:no_sources"
+    assert llm.seen == []
+
+
+def test_v2_rejects_a_citation_it_never_retrieved():
+    v2, _, _ = make_v2(reply(True, "Made up.", ["f99"]), results=GOOD)
+
+    result = v2.answer(Q)
+
+    assert result.outcome == "fallback:citations"
+    assert result.rejected is not None and result.rejected.citations == ("f99",)
+
+
+def test_v2_output_guard_blocks_an_unknown_phone_number():
+    v2, _, _ = make_v2(
+        reply(True, "Call 98765 43210 for salary.", ["f05"]), results=GOOD
+    )
+
+    assert v2.answer(Q).outcome == "fallback:unsafe_output"
+
+
+def test_v2_refusal_gets_the_support_line():
+    v2, _, _ = make_v2(reply(False, "FAQ mein nahi hai.", []), results=GOOD)
+
+    result = v2.answer(Q)
+
+    assert result.outcome == "refused"
+    assert result.answer.answer.endswith(SUPPORT_LINE)
+
+
+def test_v2_unparseable_output_falls_back():
+    v2, _, _ = make_v2(tool_reply("RagAnswer", {"answer": "no flag"}), results=GOOD)
+
+    assert v2.answer(Q).outcome == "fallback:bad_output"
+
+
+def test_v2_llm_rate_limit_is_rag_unavailable_with_status_and_retry_after():
+    from google.genai import errors as genai_errors
+    from langchain_google_genai.chat_models import GoogleRateLimitError
+
+    from ai_lab.llm import LLMError
+    from ai_lab.rag import RagUnavailable
+
+    body = {
+        "error": {
+            "code": 429,
+            "message": "quota",
+            "status": "RESOURCE_EXHAUSTED",
+            "details": [{"retryDelay": "20s"}],
+        }
+    }
+    try:
+        raise GoogleRateLimitError("rate limited") from genai_errors.ClientError(
+            429, body
+        )
+    except GoogleRateLimitError as e:
+        error = e
+    v2, _, _ = make_v2(
+        results=GOOD, llm=FailingChatModel(messages=iter([]), error=error)
+    )
+
+    with pytest.raises(RagUnavailable) as info:
+        v2.answer(Q)
+
+    assert info.value.stage == "llm"
+    cause = info.value.__cause__
+    assert isinstance(cause, LLMError)
+    assert (cause.status, cause.retry_after) == (429, 20.0)
+    assert "llm" in info.value.timings_ms
+
+
+def test_v2_embedding_failure_is_retried_then_rag_unavailable_embed():
+    from langchain_google_genai._common import GoogleGenerativeAIError
+
+    from ai_lab.rag import RagUnavailable
+
+    v2, search, _ = make_v2(
+        results=GOOD, search_error=GoogleGenerativeAIError("Error embedding content")
+    )
+
+    with pytest.raises(RagUnavailable) as info:
+        v2.answer(Q)
+
+    assert info.value.stage == "embed"
+    assert search.calls == [Q, Q, Q]  # 3 attempts
+
+
+def test_v2_database_failure_is_rag_unavailable_search():
+    from sqlalchemy.exc import OperationalError
+
+    from ai_lab.rag import RagUnavailable
+
+    v2, search, _ = make_v2(
+        results=GOOD, search_error=OperationalError("select", {}, Exception("down"))
+    )
+
+    with pytest.raises(RagUnavailable) as info:
+        v2.answer(Q)
+
+    assert info.value.stage == "search"
+    assert search.calls == [Q]  # not retried, as production
+
+
+def test_v2_retrieve_returns_fused_ids():
+    v2, _, _ = make_v2(results=GOOD)
+
+    assert v2.retrieve(Q) == ["f05", "f24", "f01"]

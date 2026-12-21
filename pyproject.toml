@@ -33,6 +33,7 @@ langchain = [
     "langchain-core==1.9.6",
     "langchain-google-genai==4.4.3",  # last release that accepts google-genai 2.x (4.5+ needs 3.x)
     "langchain-postgres==0.0.19",
+    "langchain-classic==1.1.0",  # MultiQueryRetriever, EnsembleRetriever (V2)
 ]
 
 [build-system]
