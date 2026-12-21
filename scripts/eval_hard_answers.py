@@ -92,10 +92,17 @@ def rate(values: list[bool | None]) -> str:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--split", choices=["dev", "test"], default="dev")
+    parser.add_argument(
+        "--retrieval",
+        choices=[*RETRIEVALS, "both"],
+        default="both",
+        help="rewrite alone: after a prompt change, compare with the doc's numbers",
+    )
     args = parser.parse_args()
+    names = list(RETRIEVALS) if args.retrieval == "both" else [args.retrieval]
     hard = [q for q in load_queries(HARD_QUERIES_PATH) if q.split == args.split]
 
-    results = {name: [run(q, name) for q in hard] for name in RETRIEVALS}
+    results = {name: [run(q, name) for q in hard] for name in names}
     missing = sum(r is None for rs in results.values() for r in rs)
     if missing:
         print(
@@ -132,6 +139,9 @@ def main() -> None:
             ]
             print(f"{kind:<11}{name:<10}" + "".join(f"{c:>14}" for c in cols))
 
+    if len(rows) < 2:
+        print_answers(rows[names[0]])
+        return
     print(f"\n{'id':<4} {'kind':<10} {'exp':<4}  {'phase6':<34} {'rewrite':<34}")
     for (q, r6, s6), (_, rr, sr) in zip(rows["phase6"], rows["rewrite"], strict=True):
         cells = []
@@ -152,6 +162,19 @@ def main() -> None:
             print(f"     {q.query}")
             for name, r in (("phase6", r6), ("rewrite", rr)):
                 print(f"       {name}: {rag_eval.model_text(r)[:150]}")
+
+
+def print_answers(rows: list[tuple[Query, RagResult, rag_eval.CaseScore]]) -> None:
+    """One retrieval: every query with its outcome, sources and reply."""
+    for q, r, s in rows:
+        src = " ".join(x.faq_id for x in r.sources)
+        cite = ",".join(r.answer.citations) or "-"
+        flag = "" if s.decision_correct and s.citation_correct is not False else "  <-"
+        print(
+            f"\n{q.id:<4} {q.kind or '':<10} exp {q.expected}  {r.outcome}"
+            f"  src {src}  cited {cite}{flag}"
+        )
+        print(f"     {q.query}\n     -> {rag_eval.model_text(r)[:200]}")
 
 
 if __name__ == "__main__":

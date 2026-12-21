@@ -77,6 +77,29 @@ too. Of the 5 wrong decisions left, none is retrieval:
   query's best cosine is 0.604, under the 0.62 threshold. The threshold stays
   on the original by design, so the rewrite can't rescue it.
 
+## Answer-prompt rules: tried, not kept
+
+Two rules were added together (e5f6cbc) and reverted (d44083e); the prompt
+is back to aaf92f3a9f9c.
+- **Partial answers** (answer the covered part, code appends the support line):
+  broke x45 (now cited f14, "use the Part-time filter", for "Saturday/Sunday
+  off?"; f30 before) and x01 (answered only the documents half). It also
+  marked full answers partial (x39, x55, q07). Didn't move x16 or x35.
+- **Complete lists** (a full list without the asked item answers it): x19 and
+  x32 answered correctly ("Lucknow isn't on our list; we hire in Pune, ...").
+  Never tested alone, so its effect isn't isolated from the partial rule.
+
+The main-set gate passed with both rules; the hard set showed the damage.
+
+## Backlog
+
+- Complete-list rule, alone, gated (fixes x19, x32 if it holds up).
+- x12 "slry kb aygi": refused:low_score at 0.604 < 0.62 with f05 at rank 1.
+  The threshold sits on the original query only.
+- x16 "account mein paise nahi aaye": refused with f05 in the sources.
+- x35 "30 din ho gaye ab bhi mera data dikh raha": refused with f17 in the
+  sources.
+
 ## Caveats
 
 - 33 dev queries: one query moves a rate by 0.03.
