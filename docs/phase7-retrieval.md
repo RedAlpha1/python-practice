@@ -1,7 +1,8 @@
 # Phase 7: retrieval decision
 
-Hard set, **dev split only** (33 queries: messy, near_dup, rare_term, two_topic).
-k = 3 sources go to the answer model. The test split has not been run.
+**Closed 2026-12-21.** Decided on the hard-set dev split (33 queries: messy,
+near_dup, rare_term, two_topic), checked once on the test split (26 queries,
+below). k = 3 sources go to the answer model.
 
 | method | recall@1 | recall@3 | mrr | both@3 | near_dup r@1 | added latency p50 |
 |---|---|---|---|---|---|---|
@@ -77,6 +78,38 @@ too. Of the 5 wrong decisions left, none is retrieval:
   query's best cosine is 0.604, under the 0.62 threshold. The threshold stays
   on the original by design, so the rewrite can't rescue it.
 
+## Test split (26 queries, run once at the end, nothing changed after)
+
+| method | recall@1 | recall@3 | mrr | both@3 | near_dup r@1 | added p50 |
+|---|---|---|---|---|---|---|
+| embeddings (Phase 6) | 0.92 | 1.00 | 0.96 | 1.00 | 0.83 | 0.1 ms |
+| hybrid in Python / Postgres | 0.65 / 0.73 | 0.96 | 0.80 / 0.85 | 1.00 | 0.17 / 0.50 | <1 ms |
+| rewrite only | 0.96 | 1.00 | 0.98 | 0.83 | 0.83 | 862 ms |
+| **orig+rewrite (production)** | **0.92** | **1.00** | **0.96** | **1.00** | **0.83** | **862 ms** |
+| orig+rewrite weighted | 0.96 | 1.00 | 0.98 | 1.00 | 0.83 | 862 ms |
+| cross-encoder | 0.62 | 0.77 | 0.71 | 0.83 | 0.50 | +317 ms |
+| LLM rerank | 1.00 | 1.00 | 1.00 | 1.00 | 1.00 | +938 ms |
+
+answer() end to end (`eval_hard_answers.py --split test`):
+
+| retrieval | retrieval_hit | decision | cited | language_ok | both_in_sources |
+|---|---|---|---|---|---|
+| Phase 6 | 26/26 | 19/26 | 19/19 | 25/25 | 6/6 |
+| orig+rewrite | 26/26 | 21/26 | 20/21 | 25/25 | 6/6 |
+
+What the test split says:
+- **The dev gain did not replicate.** Test queries were easier for plain
+  embeddings (recall@3 already 1.00), and orig+rewrite ties them exactly,
+  for ~0.9 s and one LLM call per message. The case for the rewrite rests on
+  dev alone (recall@3 0.91 -> 1.00, near_dup recall@1 0.33 -> 0.44).
+- **End to end +2 is mostly not retrieval.** x03 and x05 answer with rewrite
+  and refuse without; x05 had the same three sources both times, so the
+  difference is the answer model, not what it was given.
+- **What did replicate:** keywords hurt, the cross-encoder fails on Hinglish
+  (messy recall@1 0.25), LLM rerank is best (1.00), and every remaining wrong
+  decision is generation or threshold, not retrieval: x24, x51, x20, x60
+  refuse with the expected FAQ in the sources; x53 is refused:low_score.
+
 ## Answer-prompt rules: tried, not kept
 
 Two rules were added together (e5f6cbc) and reverted (d44083e); the prompt
@@ -99,6 +132,10 @@ The main-set gate passed with both rules; the hard set showed the damage.
 - x16 "account mein paise nahi aaye": refused with f05 in the sources.
 - x35 "30 din ho gaye ab bhi mera data dikh raha": refused with f17 in the
   sources.
+- Test split, same two kinds: x24, x51, x20, x60 refused with the expected FAQ
+  in the sources; x53 refused:low_score.
+- Is the rewrite worth ~0.9 s per message? It tied embeddings on the test
+  split. Measure on real traffic before Phase 8 depends on it.
 
 ## Caveats
 
