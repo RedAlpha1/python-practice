@@ -1,0 +1,237 @@
+"""Record what run_with_tools() did, round by round, and print it.
+
+Observation only: run_with_tools() is called as it is. A wrapper around `generate`
+keeps a reference to the loop's history and every response, so a run that dies
+with an LLMError (e.g. a 429) mid-question still shows the rounds it finished.
+"""
+
+import json
+from collections.abc import Callable
+from dataclasses import dataclass, field
+
+from ai_lab.llm.cost import cost_usd
+from ai_lab.llm.schemas import (
+    AssistantTurn,
+    LLMError,
+    LLMResponse,
+    ToolResult,
+    ToolResultsTurn,
+    ToolSpec,
+    Turn,
+    UserText,
+)
+from ai_lab.llm.tools import GenerateFn, Handler, ToolLoopError, run_with_tools
+
+RESULT_CHARS = 600  # a FAQ passage is long; the trace shows enough to judge it
+
+
+@dataclass
+class Round:
+    response: LLMResponse
+    turn: AssistantTurn | None  # None: the model sent an empty reply
+    results: list[ToolResult] = field(default_factory=list)
+
+
+@dataclass
+class Trace:
+    label: str
+    question: str
+    rounds: list[Round]
+    final: str | None  # the answer, or None if the run did not finish
+    error: str | None = None
+    rate_limited: bool = False  # a 429 from the model or from a tool's API call
+
+    @property
+    def tokens(self) -> tuple[int, int, int]:
+        r = [x.response for x in self.rounds]
+        return (
+            sum(x.input_tokens for x in r),
+            sum(x.output_tokens for x in r),
+            sum(x.thinking_tokens for x in r),
+        )
+
+    def cost(self) -> float | None:
+        costs = [cost_usd(x.response) for x in self.rounds]
+        if any(c is None for c in costs):
+            return None
+        return sum(c for c in costs if c is not None)
+
+
+class Recorder:
+    """Wraps `generate`; sees the history the loop passes and every response."""
+
+    def __init__(self, generate: GenerateFn) -> None:
+        self._generate = generate
+        self.history: list[Turn] = []
+        self.responses: list[LLMResponse] = []
+
+    def __call__(
+        self, turns: list[Turn], tools: list[ToolSpec]
+    ) -> tuple[AssistantTurn, LLMResponse]:
+        self.history = turns  # the loop's own list: it grows after we return
+        turn, response = self._generate(turns, tools)
+        self.responses.append(response)
+        return turn, response
+
+
+def watch_429(handlers: dict[str, Handler], seen: list[LLMError]) -> dict[str, Handler]:
+    """Same handlers, but a 429 raised inside one is noted in `seen` before
+    run_tool turns it into an error result for the model."""
+
+    def wrap(fn: Handler) -> Handler:
+        def wrapped(**kwargs: object) -> object:
+            try:
+                return fn(**kwargs)
+            except LLMError as e:
+                if e.status == 429:
+                    seen.append(e)
+                raise
+
+        return wrapped
+
+    return {name: wrap(fn) for name, fn in handlers.items()}
+
+
+def build_rounds(history: list[Turn], responses: list[LLMResponse]) -> list[Round]:
+    """Pair each model response with the assistant turn it produced and the tool
+    results that followed. A response with no turn (empty reply) gets turn=None."""
+    rounds: list[Round] = []
+    i = 0
+    for turn in history:
+        match turn:
+            case AssistantTurn():
+                rounds.append(Round(response=responses[i], turn=turn))
+                i += 1
+            case ToolResultsTurn(results=results) if rounds:
+                rounds[-1].results = results
+            case _:
+                pass
+    rounds.extend(Round(response=r, turn=None) for r in responses[i:])
+    return rounds
+
+
+def trace_question(
+    label: str,
+    question: str,
+    tools: list[ToolSpec],
+    handlers: dict[str, Handler],
+    generate: GenerateFn,
+    max_steps: int = 5,
+) -> Trace:
+    """Run one question through run_with_tools(); never raises for LLM failures."""
+    recorder = Recorder(generate)
+    tool_429s: list[LLMError] = []
+    turns: list[Turn] = [UserText(text=question)]
+
+    def trace(
+        history: list[Turn],
+        responses: list[LLMResponse],
+        *,
+        final: str | None = None,
+        error: str | None = None,
+        model_429: bool = False,
+    ) -> Trace:
+        rounds = build_rounds(history, responses)
+        limited = model_429 or bool(tool_429s)
+        return Trace(label, question, rounds, final, error, limited)
+
+    try:
+        result = run_with_tools(
+            turns,
+            tools,
+            watch_429(handlers, tool_429s),
+            generate=recorder,
+            max_steps=max_steps,
+        )
+    except ToolLoopError as e:
+        return trace(e.history, e.rounds, error=f"ToolLoopError: {e}")
+    except LLMError as e:
+        return trace(
+            recorder.history,
+            recorder.responses,
+            error=f"LLMError(status={e.status}): {e}",
+            model_429=e.status == 429,
+        )
+    final = result.history[-1]
+    assert isinstance(final, AssistantTurn)
+    return trace(result.history, result.rounds, final=final.text)
+
+
+def _short(value: object) -> str:
+    text = json.dumps(value, ensure_ascii=False)
+    if len(text) <= RESULT_CHARS:
+        return text
+    return f"{text[:RESULT_CHARS]}... ({len(text)} chars)"
+
+
+def _usd(cost: float | None) -> str:
+    return "n/a (unpriced model)" if cost is None else f"${cost:.6f}"
+
+
+def format_trace(t: Trace) -> str:
+    lines = [f"Q{t.label}: {t.question}"]
+    for n, r in enumerate(t.rounds, 1):
+        resp = r.response
+        lines.append(
+            f"  round {n}: in={resp.input_tokens} out={resp.output_tokens} "
+            f"think={resp.thinking_tokens} latency={resp.latency_ms}ms "
+            f"finish={resp.finish_reason} cost={_usd(cost_usd(resp))}"
+        )
+        if r.turn is None:
+            lines.append("    (empty reply)")
+            continue
+        if r.turn.text:
+            lines.append(f"    text: {r.turn.text!r}")
+        for call in r.turn.tool_calls:
+            lines.append(f"    call: {call.name}({_short(call.args)})")
+        for res in r.results:
+            if res.error is not None:
+                lines.append(f"    error  {res.name}: {res.error}")
+            else:
+                lines.append(f"    result {res.name}: {_short(res.output)}")
+    if t.error:
+        lines.append(f"  STOPPED: {t.error}")
+    if t.rate_limited:
+        lines.append("  RATE LIMITED (429)")
+    lines.append(f"  final: {t.final!r}" if t.final is not None else "  final: (none)")
+    tin, tout, tthink = t.tokens
+    lines.append(
+        f"  total: rounds={len(t.rounds)} tokens={tin + tout + tthink} "
+        f"(in={tin} out={tout} think={tthink}) cost={_usd(t.cost())}"
+    )
+    return "\n".join(lines)
+
+
+SYSTEM = (
+    "You are the assistant in a job-application app for gig workers. "
+    "Use the tools for every fact about the user's applications and about company "
+    "policy (pay, documents, interviews and so on). Never guess: if the tools do not "
+    "give the answer, say you don't know. "
+    "Reply in the user's language: Hindi, Hinglish or English, as they wrote."
+)
+
+QUESTIONS: dict[str, str] = {
+    "a": "Hi",
+    "b": "Salary kab aati hai?",
+    "c": "QuickKart wali job ka kya hua?",
+    "d": "QuickKart ka interview kab hai, aur kaun se documents chahiye?",
+    "e": "Meri SpeedyBox application ka status kya hai?",
+}
+
+
+def run_all(
+    labels: str,
+    tools: list[ToolSpec],
+    handlers: dict[str, Handler],
+    generate: GenerateFn,
+    on_trace: Callable[[Trace], None],
+) -> list[Trace]:
+    """Trace each question in order; stop after the first one that hit a 429."""
+    traces: list[Trace] = []
+    for label in labels:
+        t = trace_question(label, QUESTIONS[label], tools, handlers, generate)
+        traces.append(t)
+        on_trace(t)
+        if t.rate_limited:
+            break
+    return traces
