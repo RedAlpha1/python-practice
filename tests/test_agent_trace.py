@@ -87,13 +87,45 @@ def test_tool_error_is_shown():
 
 
 def test_tool_loop_error_keeps_partial_trace():
-    model = ScriptedModel([call("lookup", key="1"), call("lookup", key="2")])
+    # max_steps reached, then the forced final call is empty: ToolLoopError
+    model = ScriptedModel(
+        [call("lookup", key="1"), call("lookup", key="2"), AssistantTurn()]
+    )
     t = trace_question("x", "q", TOOLS, HANDLERS, model, max_steps=2)
 
-    assert t.final is None
+    assert t.final is None and t.stop_reason is None
     assert t.error is not None and t.error.startswith("ToolLoopError")
-    assert len(t.rounds) == 2
-    assert [r.results[0].output for r in t.rounds] == [{"key": "1"}, {"key": "2"}]
+    assert len(t.rounds) == 3
+    assert [r.results[0].output for r in t.rounds[:2]] == [{"key": "1"}, {"key": "2"}]
+    assert t.rounds[2].turn is None
+    assert "stop_reason=(failed) repeats=0" in format_trace(t)
+
+
+def test_answered_run_prints_stop_reason():
+    t = trace_question("x", "q", TOOLS, HANDLERS, ScriptedModel([say("hi")]))
+    assert (t.stop_reason, t.repeats) == ("answered", 0)
+    assert "stop_reason=answered repeats=0" in format_trace(t)
+
+
+def test_forced_final_round_is_tagged():
+    model = ScriptedModel([call("lookup", key="1"), say("from what I have")])
+    t = trace_question("x", "q", TOOLS, HANDLERS, model, max_steps=1)
+
+    assert t.stop_reason == "max_steps" and t.final == "from what I have"
+    text = format_trace(t)
+    assert "round 2 [forced final, no tools]" in text
+    assert "round 1 [forced" not in text
+    assert "stop_reason=max_steps" in text
+
+
+def test_repeats_are_counted_and_shown():
+    same = call("lookup", key="1")
+    model = ScriptedModel([same, same, say("ok")])
+    t = trace_question("x", "q", TOOLS, HANDLERS, model)
+
+    assert t.repeats == 1
+    assert "error  lookup: repeated call:" in format_trace(t)
+    assert "repeats=1" in format_trace(t)
 
 
 def test_empty_reply_round_is_kept():

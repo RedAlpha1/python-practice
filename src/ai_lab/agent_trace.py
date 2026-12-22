@@ -20,7 +20,12 @@ from ai_lab.llm.schemas import (
     Turn,
     UserText,
 )
-from ai_lab.llm.tools import GenerateFn, Handler, ToolLoopError, run_with_tools
+from ai_lab.llm.tools import (
+    GenerateFn,
+    Handler,
+    ToolLoopError,
+    run_with_tools,
+)
 
 RESULT_CHARS = 600  # a FAQ passage is long; the trace shows enough to judge it
 
@@ -40,6 +45,8 @@ class Trace:
     final: str | None  # the answer, or None if the run did not finish
     error: str | None = None
     rate_limited: bool = False  # a 429 from the model or from a tool's API call
+    stop_reason: str | None = None  # from ToolRunResult; None if the run failed
+    repeats: int = 0  # repeated calls the loop refused to run
 
     @property
     def tokens(self) -> tuple[int, int, int]:
@@ -117,6 +124,7 @@ def trace_question(
     handlers: dict[str, Handler],
     generate: GenerateFn,
     max_steps: int = 5,
+    max_repeats: int = 2,
 ) -> Trace:
     """Run one question through run_with_tools(); never raises for LLM failures."""
     recorder = Recorder(generate)
@@ -130,10 +138,19 @@ def trace_question(
         final: str | None = None,
         error: str | None = None,
         model_429: bool = False,
+        stop_reason: str | None = None,
     ) -> Trace:
         rounds = build_rounds(history, responses)
         limited = model_429 or bool(tool_429s)
-        return Trace(label, question, rounds, final, error, limited)
+        repeats = sum(
+            1
+            for r in rounds
+            for res in r.results
+            if (res.error or "").startswith("repeated call:")
+        )
+        return Trace(
+            label, question, rounds, final, error, limited, stop_reason, repeats
+        )
 
     try:
         result = run_with_tools(
@@ -142,6 +159,7 @@ def trace_question(
             watch_429(handlers, tool_429s),
             generate=recorder,
             max_steps=max_steps,
+            max_repeats=max_repeats,
         )
     except ToolLoopError as e:
         return trace(e.history, e.rounds, error=f"ToolLoopError: {e}")
@@ -154,7 +172,11 @@ def trace_question(
         )
     final = result.history[-1]
     assert isinstance(final, AssistantTurn)
-    return trace(result.history, result.rounds, final=final.text)
+    t = trace(
+        result.history, result.rounds, final=final.text, stop_reason=result.stop_reason
+    )
+    t.repeats = result.repeats  # the loop's own count is the one to report
+    return t
 
 
 def _short(value: object) -> str:
@@ -170,10 +192,12 @@ def _usd(cost: float | None) -> str:
 
 def format_trace(t: Trace) -> str:
     lines = [f"Q{t.label}: {t.question}"]
+    forced = t.stop_reason in ("max_steps", "repeats")
     for n, r in enumerate(t.rounds, 1):
         resp = r.response
+        tag = " [forced final, no tools]" if forced and n == len(t.rounds) else ""
         lines.append(
-            f"  round {n}: in={resp.input_tokens} out={resp.output_tokens} "
+            f"  round {n}{tag}: in={resp.input_tokens} out={resp.output_tokens} "
             f"think={resp.thinking_tokens} latency={resp.latency_ms}ms "
             f"finish={resp.finish_reason} cost={_usd(cost_usd(resp))}"
         )
@@ -194,6 +218,7 @@ def format_trace(t: Trace) -> str:
     if t.rate_limited:
         lines.append("  RATE LIMITED (429)")
     lines.append(f"  final: {t.final!r}" if t.final is not None else "  final: (none)")
+    lines.append(f"  stop_reason={t.stop_reason or '(failed)'} repeats={t.repeats}")
     tin, tout, tthink = t.tokens
     lines.append(
         f"  total: rounds={len(t.rounds)} tokens={tin + tout + tthink} "
@@ -225,11 +250,14 @@ def run_all(
     handlers: dict[str, Handler],
     generate: GenerateFn,
     on_trace: Callable[[Trace], None],
+    max_steps: int = 5,
 ) -> list[Trace]:
     """Trace each question in order; stop after the first one that hit a 429."""
     traces: list[Trace] = []
     for label in labels:
-        t = trace_question(label, QUESTIONS[label], tools, handlers, generate)
+        t = trace_question(
+            label, QUESTIONS[label], tools, handlers, generate, max_steps=max_steps
+        )
         traces.append(t)
         on_trace(t)
         if t.rate_limited:

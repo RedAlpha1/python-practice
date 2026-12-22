@@ -85,3 +85,55 @@ Qe: Meri SpeedyBox application ka status kya hai?
   final: 'Aapki applications ki list mein SpeedyBox company nahi hai. Mere paas sirf QuickKart aur FreshBox applications ka data hai. \n\nKya aap kisi aur application ya company ki baat kar rahe hain?'
   total: rounds=3 tokens=1338 (in=1272 out=66 think=0) cost=$0.000547
 ```
+
+## Block 1 fixes
+
+`run_with_tools()` now refuses to run an identical call twice (same name and
+args, as JSON with sorted keys) and returns a "repeated call" error in its place;
+`max_repeats=2`. When `max_steps` is reached or more than `max_repeats` repeats
+happen, it makes one more model call with no tools, after a synthetic
+instruction that is sent to the model but kept out of the returned history.
+`ToolRunResult` has `stop_reason` ("answered" | "max_steps" | "repeats") and
+`repeats`.
+
+Manual check before building the forced final call (same model, question c): one
+round with tools gave `list_my_applications({})`; then `generate_turn(history, [])`
+with the function call, its result and the instruction in the history.
+Result: **`tools=[]` accepted** (finish_reason=stop, text, no tool calls), so the
+loop calls `generate(history, [])` and `generate_turn` needed no new keyword.
+`FunctionCallingConfig(mode="NONE")` was not used.
+
+Run on 2026-12-22, gemini-3.5-flash-lite:
+
+    uv run python scripts/agent_trace.py e --out docs/phase8-agent-loop.md
+    uv run python scripts/agent_trace.py c --max-steps 2 --out docs/phase8-agent-loop.md
+
+```text
+Qe: Meri SpeedyBox application ka status kya hai?
+  round 1: in=352 out=12 think=0 latency=974ms finish=stop cost=$0.000136
+    call: list_my_applications({})
+    result list_my_applications: [{"application_id": "A17", "company": "QuickKart", "role": "Delivery partner"}, {"application_id": "A21", "company": "FreshBox", "role": "Picker"}]
+  round 2: in=424 out=13 think=0 latency=1608ms finish=stop cost=$0.000160
+    call: list_my_applications({})
+    error  list_my_applications: repeated call: list_my_applications({}) was already run in round 1; its result is above. Use it, try something different, or answer.
+  round 3: in=483 out=79 think=0 latency=1964ms finish=stop cost=$0.000342
+    text: 'Aapke list mein **QuickKart** (Delivery partner, ID: A17) aur **FreshBox** (Picker, ID: A21) applications hain, lekin **SpeedyBox** naam se koi application nahi hai. \n\nKya aap kisi aur naam ya ID (jaise A17 ya A21) ke baare mein janna chahte hain?'
+  final: 'Aapke list mein **QuickKart** (Delivery partner, ID: A17) aur **FreshBox** (Picker, ID: A21) applications hain, lekin **SpeedyBox** naam se koi application nahi hai. \n\nKya aap kisi aur naam ya ID (jaise A17 ya A21) ke baare mein janna chahte hain?'
+  stop_reason=answered repeats=1
+  total: rounds=3 tokens=1363 (in=1259 out=104 think=0) cost=$0.000638
+```
+
+```text
+Qc: QuickKart wali job ka kya hua?
+  round 1: in=351 out=12 think=0 latency=1123ms finish=stop cost=$0.000135
+    call: list_my_applications({})
+    result list_my_applications: [{"application_id": "A17", "company": "QuickKart", "role": "Delivery partner"}, {"application_id": "A21", "company": "FreshBox", "role": "Picker"}]
+  round 2: in=423 out=22 think=0 latency=1370ms finish=stop cost=$0.000182
+    call: get_application_status({"application_id": "A17"})
+    result get_application_status: {"application_id": "A17", "status": "shortlisted", "interview_at": "2026-12-23 11:00"}
+  round 3 [forced final, no tools]: in=264 out=51 think=0 latency=6983ms finish=stop cost=$0.000207
+    text: 'QuickKart (Delivery partner) wali job ke liye aapka application **shortlisted** ho gaya hai! \n\nAapka interview **23 December 2026 ko subah 11:00 baje** scheduled hai.'
+  final: 'QuickKart (Delivery partner) wali job ke liye aapka application **shortlisted** ho gaya hai! \n\nAapka interview **23 December 2026 ko subah 11:00 baje** scheduled hai.'
+  stop_reason=max_steps repeats=0
+  total: rounds=3 tokens=1123 (in=1038 out=85 think=0) cost=$0.000524
+```
