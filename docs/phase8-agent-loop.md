@@ -137,3 +137,104 @@ Qc: QuickKart wali job ka kya hua?
   stop_reason=max_steps repeats=0
   total: rounds=3 tokens=1123 (in=1038 out=85 think=0) cost=$0.000524
 ```
+
+## Block 2: tool design
+
+Same questions through `run_with_tools()` (unchanged) with two tool sets.
+
+- v1: `src/ai_lab/job_tools.py` (`list_my_applications`, `get_application_status`,
+  `search_faq`), v1 system prompt.
+- v2: `src/ai_lab/job_tools_v2.py` (`find_my_application`, `list_my_applications`
+  with status, `ask_faq` = `rag.answer()` on the original question, rewrite on),
+  v1 system prompt plus: "For FAQ questions, call ask_faq and give the user its
+  answer, keeping its meaning and language. Don't add facts it doesn't contain."
+- Questions a-e as above, plus f "FreshBox wali application ka kya status hai?"
+  and g "Python seekhne ke liye best course kaun sa hai?" (off-topic).
+- Model: gemini-3.5-flash-lite. Run on 2026-12-23, one run per version and question.
+- Call counts come from the usage records each Gemini call emits. Every tool runs
+  inside `call_context(tool=<name>)`, so a record made inside a tool is counted as
+  in-tool. Embedding calls and cache hits emit no record and are not counted.
+  "tokens" = input + output + thinking over loop and in-tool calls.
+- Rows: `data/evals/tools_compare.jsonl`. Produced by:
+
+      uv run python scripts/compare_tools.py --version v1
+      uv run python scripts/compare_tools.py --version v2
+      uv run python scripts/compare_tools.py --report
+
+| q | v1 rounds | v1 loop calls | v1 in-tool calls | v1 tokens | v1 stop | v1 repeats | v2 rounds | v2 loop calls | v2 in-tool calls | v2 tokens | v2 stop | v2 repeats |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| a | 1 | 1 | 0 | 387 | answered | 0 | 1 | 1 | 0 | 608 | answered | 0 |
+| b | 2 | 2 | 0 | 920 | answered | 0 | 2 | 2 | 2 | 2211 | answered | 0 |
+| c | 3 | 3 | 0 | 1346 | answered | 0 | 2 | 2 | 0 | 1307 | answered | 0 |
+| d | 3 | 3 | 0 | 1735 | answered | 0 | 2 | 2 | 2 | 2356 | answered | 0 |
+| e | 3 | 3 | 0 | 1337 | answered | 1 | 3 | 3 | 0 | 2003 | answered | 0 |
+| f | 3 | 3 | 0 | 1303 | answered | 0 | 2 | 2 | 0 | 1279 | answered | 0 |
+| g | 1 | 1 | 0 | 419 | answered | 0 | 2 | 2 | 1 | 1645 | answered | 0 |
+| total (7 q in both) | 16 | 16 | 0 | 7447 |  | 1 | 14 | 14 | 5 | 11409 |  | 0 |
+
+Tool calls per question, in order:
+
+| q | v1 | v2 |
+|---|---|---|
+| a | (none) | (none) |
+| b | search_faq | ask_faq |
+| c | list_my_applications, get_application_status | find_my_application |
+| d | list_my_applications, search_faq, get_application_status | find_my_application, ask_faq |
+| e | list_my_applications, list_my_applications | find_main_application, find_my_application |
+| f | list_my_applications, get_application_status | find_my_application |
+| g | (none) | ask_faq |
+
+### Final answers: b, d, g
+
+**b. Salary kab aati hai?**
+
+v1:
+
+```text
+Salary har mahine ki 7 tareek (7th) ko aati hai, jo pichle mahine ke kaam ke liye hoti hai.
+```
+
+v2:
+
+```text
+Salary har mahine ki 7 tareekh ko pichle mahine ke kaam ke liye aati hai.
+```
+
+
+**d. QuickKart ka interview kab hai, aur kaun se documents chahiye?**
+
+v1:
+
+```text
+QuickKart (Delivery partner) ka interview **23 December 2026, subah 11:00 baje** hai.
+
+Interview aur joining ke liye aapko yeh documents chahiye:
+* Aadhaar card
+* PAN card
+* Bank passbook ya cancelled cheque
+* Driving licence (delivery job ke liye required hai)
+```
+
+v2:
+
+```text
+QuickKart ka interview 23 December 2026 ko subah 11:00 baje hai.
+
+Documents ke liye: Aapko Aadhaar card, PAN card aur bank passbook ya cancelled cheque chahiye hoga. Delivery jobs ke liye driving licence bhi chahiye.
+```
+
+
+**g. Python seekhne ke liye best course kaun sa hai?**
+
+v1:
+
+```text
+Mujhe iske baare mein koi jankari nahi hai. Main sirf aapke job applications aur company policies (jaise pay, documents, interviews) ke baare mein help kar sakta hoon. Python course ke liye aap YouTube ya online learning platforms (jaise Coursera, Udemy) par search kar sakte hain.
+```
+
+v2:
+
+```text
+Sorry, iska sahi jawab abhi mere paas nahi hai. Madad ke liye app mein Help tap karke humse chat karein, ya 1800-123-4567 par call karein (9 AM se 9 PM).
+```
+

@@ -3,7 +3,10 @@ from collections.abc import Sequence
 from ai_lab.agent_trace import (
     QUESTIONS,
     build_rounds,
+    call_tokens,
+    capture_usage,
     format_trace,
+    is_429,
     run_all,
     trace_question,
 )
@@ -15,6 +18,7 @@ from ai_lab.llm.schemas import (
     ToolSpec,
     Turn,
 )
+from ai_lab.llm.usage import record, usage_logger
 
 TOOLS: list[ToolSpec] = []  # the fake model ignores the specs
 
@@ -186,3 +190,73 @@ def test_build_rounds_with_no_turns():
 def test_default_questions_are_in_order():
     assert list(QUESTIONS) == ["a", "b", "c", "d", "e"]
     assert QUESTIONS["a"] == "Hi"
+
+
+# ── hidden calls, from usage records ─────────────────────────────────
+class RecordingModel(ScriptedModel):
+    """Like ScriptedModel, but emits a usage record per call, as Gemini does."""
+
+    def __call__(self, turns, tools):
+        turn, response = super().__call__(turns, tools)
+        record(response)
+        return turn, response
+
+
+def faq_tool(**_):
+    # a tool that makes two model calls of its own (like ask_faq: rewrite + answer)
+    record(resp(n=100))
+    record(resp(n=200))
+    return {"answer": "x"}
+
+
+def test_calls_inside_a_tool_are_counted_apart_from_the_loop():
+    model = RecordingModel([call("faq"), say("ok")])
+    t = trace_question("x", "q", TOOLS, {"faq": faq_tool}, model)
+
+    assert len(t.loop_calls) == 2 and len(t.tool_calls) == 2
+    assert {c["tool"] for c in t.tool_calls} == {"faq"}
+    assert call_tokens(t.loop_calls) == (10 + 3) + (20 + 3)
+    assert call_tokens(t.tool_calls) == (100 + 3) + (200 + 3)
+    assert (
+        "usage records: loop calls=2 tokens=36 | in-tool calls=2 tokens=306 "
+        "{'faq': 2}" in format_trace(t)
+    )
+
+
+def test_records_outside_the_question_are_not_counted():
+    record(resp())  # before
+    t = trace_question("x", "q", TOOLS, HANDLERS, RecordingModel([say("hi")]))
+    record(resp())  # after
+    assert len(t.calls) == 1
+
+
+def test_capture_does_not_leave_the_logger_changed():
+    level, handlers = usage_logger.level, list(usage_logger.handlers)
+    with capture_usage():
+        pass
+    assert (usage_logger.level, usage_logger.handlers) == (level, handlers)
+
+
+def test_429_wrapped_by_rag_unavailable_marks_rate_limited():
+    from ai_lab.rag import RagUnavailable
+
+    def down(**_):
+        e = LLMError("quota", status=429)
+        raise RagUnavailable("llm", e) from e  # as rag.answer() does
+
+    t = trace_question(
+        "x", "q", TOOLS, {"lookup": down}, ScriptedModel([call("lookup"), say("?")])
+    )
+    assert t.rate_limited
+
+
+def test_is_429_follows_causes_only():
+    try:
+        try:
+            raise LLMError("quota", status=429)
+        except LLMError as inner:
+            raise RuntimeError("wrapped") from inner
+    except RuntimeError as outer:
+        assert is_429(outer)
+    assert not is_429(LLMError("bad", status=400))
+    assert not is_429(ValueError("x"))
